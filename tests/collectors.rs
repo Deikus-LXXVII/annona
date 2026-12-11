@@ -209,7 +209,7 @@ fn overview_with_missing_clis_is_economy_and_persisted() {
     let config = test_config(directory.path());
     let store = Store::open(&config.db_path()).unwrap();
     let overview = collect_overview(&config, &store, false).unwrap();
-    assert_eq!(overview["version"], "1.0.0");
+    assert_eq!(overview["version"], annona::VERSION);
     assert_eq!(overview["summary"]["total_pools"], 4);
     assert_eq!(overview["summary"]["tracked_pct_pools"], 0);
     assert_eq!(overview["summary"]["global_operating_mode"], "ECONOMY");

@@ -44,7 +44,7 @@ pub fn fake_overview(store: &Store, probe_claude: bool) -> Value {
         ..PacingInput::default()
     });
     let overview = json!({
-        "version": "1.0.0",
+        "version": annona::VERSION,
         "ts": now_ts(),
         "target_remaining_pct": 10.0,
         "summary": {

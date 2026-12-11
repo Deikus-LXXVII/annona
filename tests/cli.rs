@@ -34,7 +34,7 @@ fn version_flag_prints_package_version() {
     let directory = tempfile::tempdir().unwrap();
     let output = run(None, &["--version"], directory.path());
     assert!(output.status.success());
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "annona 1.0.0");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), format!("annona {}", annona::VERSION));
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn status_route_history_roundtrip_with_missing_clis() {
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
     let overview = stdout_json(&status);
     assert_eq!(overview["summary"]["total_pools"], 4);
-    assert_eq!(overview["version"], "1.0.0");
+    assert_eq!(overview["version"], annona::VERSION);
 
     let route = run(None, &["route", "--task-kind", "code"], directory.path());
     assert!(route.status.success());
@@ -117,7 +117,7 @@ fn doctor_reports_binaries_and_summary() {
     let output = run(None, &["doctor"], directory.path());
     assert!(output.status.success());
     let report = stdout_json(&output);
-    assert_eq!(report["version"], "1.0.0");
+    assert_eq!(report["version"], annona::VERSION);
     assert_eq!(report["bins"]["claude_quota"]["found"], false);
     assert_eq!(report["t3_summary_exists"], false);
     assert_eq!(report["summary"]["total_pools"], 4);

@@ -27,7 +27,7 @@ fn health_hides_poller_details_when_token_is_set() {
     assert_eq!(response.status, 200);
     let body = response.json();
     assert_eq!(body["status"], "ok");
-    assert_eq!(body["version"], "1.0.0");
+    assert_eq!(body["version"], annona::VERSION);
     assert!(body.get("poller").is_none());
     assert!(body["uptime_sec"].as_f64().unwrap() >= 0.0);
 }

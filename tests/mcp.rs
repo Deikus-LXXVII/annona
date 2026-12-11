@@ -61,7 +61,7 @@ fn initialize_ping_and_list() {
     .unwrap();
     assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(init["result"]["serverInfo"]["name"], "annona");
-    assert_eq!(init["result"]["serverInfo"]["version"], "1.0.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], annona::VERSION);
     assert_eq!(init["result"]["capabilities"], json!({"tools": {}}));
     let default_version = handle_request(&json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}), &context).unwrap();
     assert_eq!(default_version["result"]["protocolVersion"], "2024-11-05");
@@ -130,7 +130,7 @@ fn status_is_compact_by_default_and_verbose_on_request() {
 
     let verbose = payload(&call(&context, "annona_status", json!({"verbose": true, "refresh": true})));
     assert!(verbose["pools"][0]["pacing"]["subagent_policy"]["guidance"].is_string());
-    assert_eq!(verbose["version"], "1.0.0");
+    assert_eq!(verbose["version"], annona::VERSION);
 }
 
 #[test]
