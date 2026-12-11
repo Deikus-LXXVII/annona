@@ -1,0 +1,981 @@
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use crate::collectors::{default_collector, read_keychain_secret, CollectorFn};
+use crate::config::Config;
+use crate::error::Error;
+use crate::metrics::render_prometheus_metrics;
+use crate::pacing::recommend_routing_with_split;
+use crate::store::Store;
+use crate::util::{
+    display_or, finite, now_ts, parse_iso_timestamp, round_to, scrub_text, truncate_chars,
+};
+use crate::VERSION;
+
+pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+pub const WILDCARD_HOSTS: [&str; 2] = ["0.0.0.0", "::"];
+pub const MAX_POST_BODY_BYTES: usize = 16384;
+const MAX_LINE_BYTES: usize = 65536;
+const MAX_HEADER_COUNT: usize = 100;
+const IDLE_AFTER_SEC: f64 = 900.0;
+const CONNECTION_STACK_BYTES: usize = 1024 * 1024;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub enum PollOutcome {
+    Overview(Value),
+    InProgress(Option<Value>),
+    Error(String),
+}
+
+impl PollOutcome {
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Overview(overview) => overview,
+            Self::InProgress(overview) => {
+                json!({"status": "poll_in_progress", "overview": overview.unwrap_or(Value::Null)})
+            }
+            Self::Error(message) => json!({"error": message}),
+        }
+    }
+}
+
+pub struct PollLoop {
+    config: Config,
+    store: Arc<Store>,
+    collector: Arc<CollectorFn>,
+    interval_sec: u64,
+    idle_interval_sec: u64,
+    pub poll_lock: Mutex<()>,
+    last_poll: Mutex<(Option<f64>, Option<String>)>,
+    last_activity_bits: AtomicU64,
+    wakeup: (Mutex<bool>, Condvar),
+    stopping: AtomicBool,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PollLoop {
+    pub fn new(config: Config, store: Arc<Store>, collector: Arc<CollectorFn>) -> Arc<Self> {
+        let interval_sec = config.poll_interval_sec.max(30);
+        let idle_interval_sec = config.idle_poll_interval_sec.max(interval_sec);
+        Arc::new(Self {
+            config,
+            store,
+            collector,
+            interval_sec,
+            idle_interval_sec,
+            poll_lock: Mutex::new(()),
+            last_poll: Mutex::new((None, None)),
+            last_activity_bits: AtomicU64::new(now_ts().to_bits()),
+            wakeup: (Mutex::new(false), Condvar::new()),
+            stopping: AtomicBool::new(false),
+            worker: Mutex::new(None),
+        })
+    }
+
+    pub fn touch_activity(&self) {
+        self.last_activity_bits.store(now_ts().to_bits(), Ordering::Relaxed);
+    }
+
+    fn next_sleep(&self) -> Duration {
+        let last_activity = f64::from_bits(self.last_activity_bits.load(Ordering::Relaxed));
+        let seconds = if now_ts() - last_activity > IDLE_AFTER_SEC {
+            self.idle_interval_sec
+        } else {
+            self.interval_sec
+        };
+        Duration::from_secs(seconds)
+    }
+
+    pub fn start(self: &Arc<Self>) {
+        let poller = Arc::clone(self);
+        let handle = thread::Builder::new()
+            .name("annona-poller".to_string())
+            .stack_size(CONNECTION_STACK_BYTES)
+            .spawn(move || poller.run())
+            .ok();
+        *self.worker.lock().unwrap_or_else(PoisonError::into_inner) = handle;
+    }
+
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let (flag, condvar) = &self.wakeup;
+        *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        condvar.notify_all();
+        let handle = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn poll_now(&self, probe_claude: bool) -> PollOutcome {
+        let _guard = match self.poll_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let cached = self.store.load_latest_overview().ok().flatten();
+                return PollOutcome::InProgress(cached);
+            }
+        };
+        let attempt = catch_unwind(AssertUnwindSafe(|| {
+            (self.collector)(&self.config, &self.store, probe_claude)
+        }));
+        let (outcome, error) = match attempt {
+            Ok(Ok(overview)) => (PollOutcome::Overview(overview), None),
+            Ok(Err(error)) => {
+                let message = scrub_text(&error.describe());
+                (PollOutcome::Error(message.clone()), Some(message))
+            }
+            Err(_) => {
+                let message = scrub_text("RuntimeError: collector panicked");
+                (PollOutcome::Error(message.clone()), Some(message))
+            }
+        };
+        *self.last_poll.lock().unwrap_or_else(PoisonError::into_inner) = (Some(now_ts()), error);
+        outcome
+    }
+
+    pub fn status(&self) -> Value {
+        let (timestamp, error) = self
+            .last_poll
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        json!({"ts": timestamp, "error": error})
+    }
+
+    fn run(&self) {
+        let (flag, condvar) = &self.wakeup;
+        while !self.stopping.load(Ordering::SeqCst) {
+            *flag.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            self.poll_now(false);
+            let guard = flag.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = condvar.wait_timeout_while(guard, self.next_sleep(), |woken| {
+                !*woken && !self.stopping.load(Ordering::SeqCst)
+            });
+        }
+    }
+}
+
+pub struct ServerContext {
+    pub config: Config,
+    pub store: Arc<Store>,
+    pub poller: Arc<PollLoop>,
+    pub started_at: f64,
+    pub auth_token: String,
+    valid_hosts: HashSet<String>,
+    wildcard_bound: bool,
+}
+
+impl ServerContext {
+    pub fn new(
+        config: Config,
+        store: Arc<Store>,
+        poller: Arc<PollLoop>,
+        started_at: f64,
+        auth_token: String,
+        allowed_hosts: Option<&[String]>,
+    ) -> Self {
+        let mut valid_hosts: HashSet<String> = match allowed_hosts {
+            Some(hosts) if !hosts.is_empty() => hosts.iter().map(|host| host.to_lowercase()).collect(),
+            _ => LOOPBACK_HOSTS.iter().map(|host| (*host).to_string()).collect(),
+        };
+        let wildcard_bound = WILDCARD_HOSTS.iter().any(|host| valid_hosts.contains(*host));
+        valid_hosts.extend(LOOPBACK_HOSTS.iter().map(|host| (*host).to_string()));
+        Self {
+            config,
+            store,
+            poller,
+            started_at,
+            auth_token,
+            valid_hosts,
+            wildcard_bound,
+        }
+    }
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+type Reply<T> = std::result::Result<T, Response>;
+
+fn json_response(status: u16, payload: &Value) -> Response {
+    Response {
+        status,
+        content_type: "application/json; charset=utf-8".to_string(),
+        body: serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec()),
+    }
+}
+
+fn error_response(status: u16, message: &str) -> Response {
+    json_response(status, &json!({"error": message}))
+}
+
+fn internal_error(error: Error) -> Response {
+    error_response(500, &scrub_text(&error.describe()))
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
+}
+
+pub struct Request<R> {
+    pub method: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    reader: R,
+    trusted_local: bool,
+}
+
+impl<R> Request<R> {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn query_value(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(key, value)| key == name && !value.is_empty())
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => decoded.push(b' '),
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                match hex.and_then(|digits| u8::from_str_radix(digits, 16).ok()) {
+                    Some(byte) => {
+                        decoded.push(byte);
+                        index += 2;
+                    }
+                    None => decoded.push(b'%'),
+                }
+            }
+            other => decoded.push(other),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+pub fn parse_query(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (percent_decode(name), percent_decode(value)))
+        .collect()
+}
+
+fn read_limited_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<String>> {
+    let mut buffer = Vec::new();
+    let mut limited = reader.take(MAX_LINE_BYTES as u64 + 1);
+    let read = limited.read_until(b'\n', &mut buffer)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buffer.len() > MAX_LINE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+    }
+    let line: String = buffer.iter().map(|byte| char::from(*byte)).collect();
+    Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+}
+
+enum ParseFailure {
+    Closed,
+    Reply(u16, &'static str),
+}
+
+fn parse_request<R: BufRead>(mut reader: R) -> std::result::Result<(Request<R>, String), ParseFailure> {
+    let request_line = match read_limited_line(&mut reader) {
+        Ok(Some(line)) => line,
+        Ok(None) | Err(_) => return Err(ParseFailure::Closed),
+    };
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let [method, target, version] = parts.as_slice() else {
+        return Err(ParseFailure::Reply(400, "bad request syntax"));
+    };
+    if !version.starts_with("HTTP/") {
+        return Err(ParseFailure::Reply(400, "bad request version"));
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        let line = match read_limited_line(&mut reader) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => return Err(ParseFailure::Reply(431, "header line too long")),
+        };
+        if line.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            return Err(ParseFailure::Reply(431, "too many headers"));
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    let without_fragment = target.split('#').next().unwrap_or("");
+    let (path, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    let request = Request {
+        method: (*method).to_string(),
+        path: path.to_string(),
+        query: parse_query(query),
+        headers,
+        reader,
+        trusted_local: false,
+    };
+    Ok((request, request_line))
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
+}
+
+fn check_host<R>(context: &ServerContext, request: &Request<R>) -> Option<Response> {
+    if context.wildcard_bound {
+        return None;
+    }
+    let host_header = request.header("host").unwrap_or("").trim().to_lowercase();
+    if host_header.is_empty() {
+        return Some(error_response(400, "missing Host header"));
+    }
+    let hostname = match host_header.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or("").to_string(),
+        None => host_header.split(':').next().unwrap_or("").to_string(),
+    };
+    if context.valid_hosts.contains(&hostname) {
+        None
+    } else {
+        Some(error_response(403, "forbidden host"))
+    }
+}
+
+fn check_auth<R>(context: &ServerContext, request: &Request<R>) -> Option<Response> {
+    if request.trusted_local {
+        return None;
+    }
+    if let Some(denied) = check_host(context, request) {
+        return Some(denied);
+    }
+    if context.auth_token.is_empty() {
+        return None;
+    }
+    let supplied = request.header("authorization").unwrap_or("");
+    let supplied_bytes: Vec<u8> = supplied.chars().flat_map(|character| {
+        let mut buffer = [0u8; 4];
+        character.encode_utf8(&mut buffer).as_bytes().to_vec()
+    }).collect();
+    let expected = format!("Bearer {}", context.auth_token);
+    if constant_time_equal(&supplied_bytes, expected.as_bytes()) {
+        None
+    } else {
+        Some(error_response(401, "unauthorized"))
+    }
+}
+
+fn latest_or_poll(context: &ServerContext) -> Reply<Value> {
+    if let Some(cached) = context.store.load_latest_overview().map_err(internal_error)? {
+        return Ok(cached);
+    }
+    match context.poller.poll_now(false) {
+        PollOutcome::Overview(overview) | PollOutcome::InProgress(Some(overview)) => Ok(overview),
+        PollOutcome::InProgress(None) => Err(error_response(503, "poll_in_progress")),
+        PollOutcome::Error(message) => Err(error_response(503, &message)),
+    }
+}
+
+fn handle_status<R>(context: &ServerContext, request: &Request<R>) -> Reply<Response> {
+    let refresh = request
+        .query_value("refresh")
+        .is_some_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes"));
+    if refresh {
+        let fetch_site = request.header("sec-fetch-site").unwrap_or("").trim().to_lowercase();
+        let fetch_dest = request.header("sec-fetch-dest").unwrap_or("").trim().to_lowercase();
+        let has_origin = request.header("origin").is_some_and(|value| !value.is_empty());
+        if has_origin
+            || fetch_site == "cross-site"
+            || matches!(fetch_dest.as_str(), "image" | "document" | "script" | "iframe")
+        {
+            return Ok(error_response(403, "browser/cross-origin refresh blocked"));
+        }
+    }
+    let outcome = if refresh {
+        context.poller.poll_now(false)
+    } else {
+        match context.store.load_latest_overview().map_err(internal_error)? {
+            Some(cached) => PollOutcome::Overview(cached),
+            None => context.poller.poll_now(false),
+        }
+    };
+    Ok(match outcome {
+        PollOutcome::Overview(overview) => json_response(200, &overview),
+        PollOutcome::Error(message) => error_response(503, &message),
+        PollOutcome::InProgress(Some(Value::Object(mut cached))) => {
+            cached.insert("poll_in_progress".to_string(), Value::Bool(true));
+            json_response(200, &Value::Object(cached))
+        }
+        PollOutcome::InProgress(_) => error_response(503, "poll_in_progress"),
+    })
+}
+
+fn handle_history<R>(context: &ServerContext, request: &Request<R>) -> Reply<Response> {
+    let pool_id = request.query_value("pool_id").unwrap_or("").trim().to_string();
+    let raw_hours = request.query_value("hours").unwrap_or("168");
+    let Ok(parsed_hours) = raw_hours.trim().parse::<i128>() else {
+        return Ok(error_response(400, "hours must be an integer"));
+    };
+    let hours = parsed_hours.clamp(1, 24 * 35) as i64;
+    let points = context
+        .store
+        .history(&pool_id, hours, 500)
+        .map_err(internal_error)?;
+    Ok(json_response(
+        200,
+        &json!({
+            "pool_id": if pool_id.is_empty() { Value::Null } else { Value::from(pool_id) },
+            "hours": hours,
+            "count": points.len(),
+            "points": points,
+        }),
+    ))
+}
+
+fn handle_get<R>(context: &ServerContext, request: &Request<R>) -> Reply<Response> {
+    if request.path == "/health" {
+        let mut payload = Map::new();
+        payload.insert("status".to_string(), Value::from("ok"));
+        payload.insert("version".to_string(), Value::from(VERSION));
+        payload.insert(
+            "uptime_sec".to_string(),
+            Value::from(round_to(now_ts() - context.started_at, 1)),
+        );
+        if context.auth_token.is_empty() {
+            payload.insert("poller".to_string(), context.poller.status());
+        }
+        return Ok(json_response(200, &Value::Object(payload)));
+    }
+    if let Some(denied) = check_auth(context, request) {
+        return Ok(denied);
+    }
+    context.poller.touch_activity();
+    match request.path.as_str() {
+        "/metrics" => {
+            let overview = latest_or_poll(context)?;
+            Ok(Response {
+                status: 200,
+                content_type: "text/plain; version=0.0.4; charset=utf-8".to_string(),
+                body: render_prometheus_metrics(&overview).into_bytes(),
+            })
+        }
+        "/api/status" => handle_status(context, request),
+        "/api/route" => {
+            let task_kind = request.query_value("task_kind").unwrap_or("general").trim().to_lowercase();
+            let urgency = request.query_value("urgency").unwrap_or("normal").trim().to_lowercase();
+            let overview = latest_or_poll(context)?;
+            let no_pools = Vec::new();
+            let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
+            Ok(json_response(200, &recommend_routing_with_split(pools, &task_kind, &urgency)))
+        }
+        "/api/history" => handle_history(context, request),
+        _ => Ok(error_response(404, "not found")),
+    }
+}
+
+fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Value, String> {
+    let raw_length = request.header("content-length").unwrap_or("").to_string();
+    if raw_length.is_empty() {
+        return Ok(json!({}));
+    }
+    let length: i64 = raw_length
+        .trim()
+        .parse()
+        .map_err(|_| "invalid Content-Length".to_string())?;
+    if length < 0 || length as usize > MAX_POST_BODY_BYTES {
+        return Err("request body too large".to_string());
+    }
+    if length == 0 {
+        return Ok(json!({}));
+    }
+    let mut body = Vec::new();
+    request
+        .reader
+        .by_ref()
+        .take(length as u64)
+        .read_to_end(&mut body)
+        .map_err(|error| error.to_string())?;
+    let text = String::from_utf8(body).map_err(|error| error.to_string())?;
+    let data: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    if data.is_object() {
+        Ok(data)
+    } else {
+        Err("JSON body must be an object".to_string())
+    }
+}
+
+fn handle_probe(context: &ServerContext, body: &Value) -> Reply<Response> {
+    let provider = display_or(body.get("provider"), "all").trim().to_lowercase();
+    if !matches!(provider.as_str(), "all" | "claude" | "antigravity" | "opencode") {
+        return Ok(error_response(400, &format!("unsupported provider: {provider}")));
+    }
+    let want_claude = matches!(provider.as_str(), "all" | "claude");
+    let mut claim = None;
+    if want_claude {
+        let outcome = context
+            .store
+            .claim_probe("claude", context.config.probe_cooldown_sec)
+            .map_err(internal_error)?;
+        if !outcome.allowed {
+            let overview = match context.store.load_latest_overview().map_err(internal_error)? {
+                Some(cached) => cached,
+                None => context.poller.poll_now(false).into_value(),
+            };
+            return Ok(json_response(
+                200,
+                &json!({
+                    "status": "cooldown",
+                    "cooldown_remaining_sec": outcome.wait_sec,
+                    "overview": overview,
+                }),
+            ));
+        }
+        claim = Some(outcome);
+    }
+    let restore = || {
+        if let Some(outcome) = claim {
+            let _ = context
+                .store
+                .restore_probe("claude", outcome.previous_ts, outcome.claimed_ts);
+        }
+    };
+    match context.poller.poll_now(want_claude) {
+        PollOutcome::InProgress(overview) => {
+            restore();
+            Ok(json_response(200, &PollOutcome::InProgress(overview).into_value()))
+        }
+        PollOutcome::Error(message) => {
+            restore();
+            Ok(error_response(503, &message))
+        }
+        PollOutcome::Overview(overview) => {
+            Ok(json_response(200, &json!({"status": "ok", "overview": overview})))
+        }
+    }
+}
+
+fn valid_used_pct(value: Option<&Value>) -> Option<f64> {
+    let number = match value? {
+        Value::Number(number) => number.as_f64().and_then(finite)?,
+        _ => return None,
+    };
+    (0.0..=100.0).contains(&number).then_some(number)
+}
+
+fn handle_anchor(context: &ServerContext, body: &Value) -> Reply<Response> {
+    let pool_id = display_or(body.get("pool_id"), "").trim().to_string();
+    let resets_at = parse_iso_timestamp(body.get("resets_at"));
+    let note = truncate_chars(&display_or(body.get("note"), ""), 200);
+    let Some(used_pct) = valid_used_pct(body.get("used_pct")).filter(|_| !pool_id.is_empty()) else {
+        return Ok(error_response(
+            400,
+            "pool_id and finite numeric used_pct (0..100) are required",
+        ));
+    };
+    let Some(resets_at) = resets_at.filter(|reset| *reset > now_ts()) else {
+        return Ok(error_response(400, "resets_at must be a future ISO timestamp or epoch"));
+    };
+    let anchor = context
+        .store
+        .set_anchor(&pool_id, used_pct, resets_at, &note)
+        .map_err(internal_error)?;
+    Ok(match context.poller.poll_now(false) {
+        PollOutcome::Error(message) => {
+            json_response(503, &json!({"anchor": anchor, "error": message}))
+        }
+        PollOutcome::InProgress(overview) => json_response(
+            200,
+            &json!({
+                "status": "poll_in_progress",
+                "anchor": anchor,
+                "overview": overview.unwrap_or(Value::Null),
+            }),
+        ),
+        PollOutcome::Overview(overview) => {
+            json_response(200, &json!({"status": "ok", "anchor": anchor, "overview": overview}))
+        }
+    })
+}
+
+fn handle_post<R: Read>(context: &ServerContext, request: &mut Request<R>) -> Reply<Response> {
+    if let Some(denied) = check_auth(context, request) {
+        return Ok(denied);
+    }
+    context.poller.touch_activity();
+    if request.header("origin").is_some_and(|value| !value.is_empty()) {
+        return Ok(error_response(403, "cross-origin POST blocked"));
+    }
+    let body = match read_json_body(request) {
+        Ok(body) => body,
+        Err(message) => return Ok(error_response(400, &message)),
+    };
+    match request.path.as_str() {
+        "/api/probe" => handle_probe(context, &body),
+        "/api/anchor" => handle_anchor(context, &body),
+        _ => Ok(error_response(404, "not found")),
+    }
+}
+
+pub trait ClientStream: Read + Write + Sized + Send + 'static {
+    const TRUSTED_LOCAL: bool;
+    fn duplicate(&self) -> std::io::Result<Self>;
+    fn apply_timeouts(&self, timeout: Duration);
+    fn peer_label(&self) -> String;
+}
+
+impl ClientStream for TcpStream {
+    const TRUSTED_LOCAL: bool = false;
+
+    fn duplicate(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn apply_timeouts(&self, timeout: Duration) {
+        let _ = self.set_read_timeout(Some(timeout));
+        let _ = self.set_write_timeout(Some(timeout));
+    }
+
+    fn peer_label(&self) -> String {
+        self.peer_addr()
+            .map_or_else(|_| "-".to_string(), |address| address.ip().to_string())
+    }
+}
+
+impl ClientStream for UnixStream {
+    const TRUSTED_LOCAL: bool = true;
+
+    fn duplicate(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn apply_timeouts(&self, timeout: Duration) {
+        let _ = self.set_read_timeout(Some(timeout));
+        let _ = self.set_write_timeout(Some(timeout));
+    }
+
+    fn peer_label(&self) -> String {
+        "unix".to_string()
+    }
+}
+
+fn write_response<W: Write>(stream: &mut W, response: &Response) {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        response.status,
+        reason_phrase(response.status),
+        response.content_type,
+        response.body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&response.body);
+    let _ = stream.flush();
+}
+
+fn log_request(peer: &str, request_line: &str, status: u16) {
+    let timestamp = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{timestamp} {peer} \"{request_line}\" {status} -");
+    let _ = stdout.flush();
+}
+
+fn dispatch<S: ClientStream>(context: &ServerContext, request: &mut Request<BufReader<S>>) -> Response {
+    let outcome = catch_unwind(AssertUnwindSafe(|| match request.method.as_str() {
+        "GET" => handle_get(context, request),
+        "POST" => handle_post(context, request),
+        _ => Ok(error_response(501, "unsupported method")),
+    }));
+    match outcome {
+        Ok(Ok(response)) | Ok(Err(response)) => response,
+        Err(_) => error_response(500, "RuntimeError: handler panicked"),
+    }
+}
+
+fn handle_connection<S: ClientStream>(stream: S, context: &ServerContext) {
+    stream.apply_timeouts(CONNECTION_TIMEOUT);
+    let peer = stream.peer_label();
+    let Ok(mut writer) = stream.duplicate() else {
+        return;
+    };
+    match parse_request(BufReader::new(stream)) {
+        Ok((mut request, request_line)) => {
+            request.trusted_local = S::TRUSTED_LOCAL;
+            let response = dispatch(context, &mut request);
+            write_response(&mut writer, &response);
+            log_request(&peer, &request_line, response.status);
+        }
+        Err(ParseFailure::Reply(status, message)) => {
+            write_response(&mut writer, &error_response(status, message));
+        }
+        Err(ParseFailure::Closed) => {}
+    }
+}
+
+fn accept_loop<S: ClientStream>(
+    connections: impl Iterator<Item = std::io::Result<S>>,
+    context: Arc<ServerContext>,
+    stop: Arc<AtomicBool>,
+) {
+    for incoming in connections {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(stream) = incoming else {
+            continue;
+        };
+        let connection_context = Arc::clone(&context);
+        let _ = thread::Builder::new()
+            .stack_size(CONNECTION_STACK_BYTES)
+            .spawn(move || handle_connection(stream, &connection_context));
+    }
+}
+
+pub fn serve(listener: TcpListener, context: Arc<ServerContext>, stop: Arc<AtomicBool>) {
+    accept_loop(listener.incoming(), context, stop);
+}
+
+pub fn serve_unix(listener: UnixListener, context: Arc<ServerContext>, stop: Arc<AtomicBool>) {
+    accept_loop(listener.incoming(), context, stop);
+}
+
+pub fn bind_unix_socket(path: &Path) -> std::io::Result<UnixListener> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if !metadata.file_type().is_socket() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn truthy_env(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| matches!(value.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn resolve_auth_token() -> String {
+    let configured = std::env::var("ANNONA_TOKEN").unwrap_or_default().trim().to_string();
+    if !configured.is_empty() {
+        return configured;
+    }
+    if truthy_env("ANNONA_USE_KEYCHAIN") {
+        return read_keychain_secret("annona-token");
+    }
+    String::new()
+}
+
+fn resolve_bind_address(host: &str, port: u16) -> Option<SocketAddr> {
+    if host.contains(':') {
+        return host
+            .parse::<Ipv6Addr>()
+            .ok()
+            .map(|address| SocketAddr::new(IpAddr::V6(address), port));
+    }
+    if let Ok(address) = host.parse::<Ipv4Addr>() {
+        return Some(SocketAddr::new(IpAddr::V4(address), port));
+    }
+    (host, port)
+        .to_socket_addrs()
+        .ok()?
+        .find(SocketAddr::is_ipv4)
+}
+
+fn wake_address(address: SocketAddr) -> SocketAddr {
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port()),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), address.port()),
+        _ => address,
+    }
+}
+
+pub fn parse_hosts(bind_host: &str) -> Vec<String> {
+    let hosts: Vec<String> = bind_host
+        .split(',')
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_string)
+        .collect();
+    if hosts.is_empty() {
+        vec!["127.0.0.1".to_string()]
+    } else {
+        hosts
+    }
+}
+
+pub fn run_daemon(config: Config) -> i32 {
+    let auth_token = resolve_auth_token();
+    let allow_unauthenticated_remote = truthy_env("ANNONA_ALLOW_UNAUTH_REMOTE");
+    let hosts = parse_hosts(&config.bind_host);
+    let remote = hosts.iter().any(|host| !LOOPBACK_HOSTS.contains(&host.as_str()));
+    if auth_token.is_empty() && remote && !allow_unauthenticated_remote {
+        eprintln!(
+            "Refusing to bind non-loopback address without ANNONA_TOKEN. Set ANNONA_TOKEN (or ANNONA_USE_KEYCHAIN=1 on macOS) or pass ANNONA_ALLOW_UNAUTH_REMOTE=1."
+        );
+        return 1;
+    }
+
+    let started_at = now_ts();
+    let store = match Store::open(&config.db_path()) {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            eprintln!("{}", error.describe());
+            return 1;
+        }
+    };
+    let mut listeners = Vec::new();
+    for host in &hosts {
+        let bound = resolve_bind_address(host, config.bind_port)
+            .ok_or_else(|| format!("cannot resolve bind host {host}"))
+            .and_then(|address| TcpListener::bind(address).map_err(|error| format!("{host}: {error}")));
+        match bound {
+            Ok(listener) => listeners.push(listener),
+            Err(message) => {
+                eprintln!("{message}");
+                return 1;
+            }
+        }
+    }
+
+    let socket_path = config.socket_path();
+    let unix_listener = match bind_unix_socket(&socket_path) {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            eprintln!("unix socket disabled: {error}");
+            None
+        }
+    };
+
+    let poller = PollLoop::new(config.clone(), Arc::clone(&store), default_collector());
+    let allowed: Vec<String> = hosts.iter().map(|host| host.to_lowercase()).collect();
+    let context = Arc::new(ServerContext::new(
+        config.clone(),
+        Arc::clone(&store),
+        Arc::clone(&poller),
+        started_at,
+        auth_token,
+        Some(&allowed),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake_targets: Vec<SocketAddr> = listeners
+        .iter()
+        .filter_map(|listener| listener.local_addr().ok())
+        .map(wake_address)
+        .collect();
+    let handler_stop = Arc::clone(&stop);
+    let wake_socket = unix_listener.as_ref().map(|_| socket_path.clone());
+    let _ = ctrlc::set_handler(move || {
+        handler_stop.store(true, Ordering::SeqCst);
+        for target in &wake_targets {
+            let _ = TcpStream::connect_timeout(target, Duration::from_secs(1));
+        }
+        if let Some(path) = &wake_socket {
+            let _ = UnixStream::connect(path);
+        }
+    });
+
+    poller.start();
+    let bound_list: Vec<String> = hosts
+        .iter()
+        .map(|host| {
+            if host.contains(':') {
+                format!("http://[{host}]:{}", config.bind_port)
+            } else {
+                format!("http://{host}:{}", config.bind_port)
+            }
+        })
+        .collect();
+    let socket_note = if unix_listener.is_some() {
+        format!(" socket={}", socket_path.display())
+    } else {
+        String::new()
+    };
+    println!(
+        "annona-daemon listening on {} poll={}s db={}{socket_note}",
+        bound_list.join(", "),
+        config.poll_interval_sec,
+        config.db_path().display()
+    );
+    let _ = std::io::stdout().flush();
+
+    let socket_bound = unix_listener.is_some();
+    let mut workers: Vec<JoinHandle<()>> = listeners
+        .into_iter()
+        .map(|listener| {
+            let worker_context = Arc::clone(&context);
+            let worker_stop = Arc::clone(&stop);
+            thread::spawn(move || serve(listener, worker_context, worker_stop))
+        })
+        .collect();
+    if let Some(listener) = unix_listener {
+        let worker_context = Arc::clone(&context);
+        let worker_stop = Arc::clone(&stop);
+        workers.push(thread::spawn(move || serve_unix(listener, worker_context, worker_stop)));
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
+    if socket_bound {
+        let _ = std::fs::remove_file(&socket_path);
+    }
+    poller.stop();
+    0
+}
+

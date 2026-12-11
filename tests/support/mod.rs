@@ -1,0 +1,193 @@
+#![allow(dead_code)]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use annona::collectors::CollectorFn;
+use annona::config::Config;
+use annona::daemon::{serve, PollLoop, ServerContext};
+use annona::pacing::{evaluate_pool_pacing, PacingInput};
+use annona::store::Store;
+use annona::util::now_ts;
+use serde_json::{json, Value};
+
+pub fn test_config(directory: &std::path::Path) -> Config {
+    let mut config = Config::from_env();
+    config.data_dir = directory.to_path_buf();
+    config.t3_userdata_dir = directory.join("t3");
+    config.fornax_url = String::new();
+    config.claude_quota_bin = "annona-test-missing-claude-quota".to_string();
+    config.agy_bin = "annona-test-missing-agy".to_string();
+    config.opencode_bin = "annona-test-missing-opencode".to_string();
+    config
+}
+
+pub fn fake_overview(store: &Store, probe_claude: bool) -> Value {
+    let now = now_ts();
+    let resets_at = now + 48.0 * 3600.0;
+    let anchor = store.get_anchor("cursor-grok").unwrap();
+    let anchor_field = |key: &str| anchor.as_ref().map(|value| value[key].clone()).unwrap_or(Value::Null);
+    let cursor_pacing = evaluate_pool_pacing(&PacingInput {
+        used_pct: anchor.as_ref().and_then(|value| value["used_pct"].as_f64()),
+        resets_at: anchor.as_ref().and_then(|value| value["resets_at"].as_f64()),
+        now_ts: Some(now),
+        ..PacingInput::default()
+    });
+    let claude_pacing = evaluate_pool_pacing(&PacingInput {
+        used_pct: Some(40.0),
+        resets_at: Some(resets_at),
+        five_hour_used_pct: Some(10.0),
+        now_ts: Some(now),
+        ..PacingInput::default()
+    });
+    let overview = json!({
+        "version": "1.0.0",
+        "ts": now_ts(),
+        "target_remaining_pct": 10.0,
+        "summary": {
+            "total_pools": 2,
+            "tracked_pct_pools": if anchor.is_some() { 2 } else { 1 },
+            "surge_pools": ["claude"],
+            "cooldown_pools": [],
+        },
+        "pools": [
+            {
+                "pool_id": "claude",
+                "label": "Claude Code",
+                "provider": "claude",
+                "models": ["claude-opus-5-5"],
+                "ok": true,
+                "source": if probe_claude { "claude-quota:probe" } else { "claude-quota:status" },
+                "confidence": "exact_cli",
+                "resets_at": resets_at,
+                "five_hour_resets_at": now + 3.0 * 3600.0,
+                "spend": {"cost_7d_usd": 120.5, "cost_24h_usd": 20.0},
+                "pacing": claude_pacing,
+            },
+            {
+                "pool_id": "cursor-grok",
+                "label": "Grok Build / Cursor",
+                "provider": "cursor",
+                "models": ["grok-4.7"],
+                "ok": true,
+                "source": if anchor.is_some() { "anchored" } else { "t3-local-cache" },
+                "confidence": if anchor.is_some() { "anchored_manual" } else { "tokens_only" },
+                "resets_at": anchor_field("resets_at"),
+                "five_hour_resets_at": Value::Null,
+                "spend": {"cost_7d_usd": 15.0, "cost_24h_usd": 3.0},
+                "pacing": cursor_pacing,
+            },
+        ],
+        "colab": {"ok": true, "balance_cu": 1500.0, "active_sessions": 0, "active_jobs": 0},
+    });
+    store.record_snapshot(&overview).unwrap();
+    overview
+}
+
+pub fn fake_collector() -> Arc<CollectorFn> {
+    Arc::new(|_config, store, probe_claude| Ok(fake_overview(store, probe_claude)))
+}
+
+pub struct TestServer {
+    pub address: SocketAddr,
+    pub context: Arc<ServerContext>,
+    pub store: Arc<Store>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+pub fn start_server(
+    config: Config,
+    collector: Arc<CollectorFn>,
+    token: &str,
+    allowed_hosts: Option<&[String]>,
+) -> TestServer {
+    let store = Arc::new(Store::open(&config.db_path()).unwrap());
+    let poller = PollLoop::new(config.clone(), Arc::clone(&store), collector);
+    let context = Arc::new(ServerContext::new(
+        config,
+        Arc::clone(&store),
+        poller,
+        now_ts(),
+        token.to_string(),
+        allowed_hosts,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_context = Arc::clone(&context);
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || serve(listener, worker_context, worker_stop));
+    TestServer {
+        address,
+        context,
+        store,
+        stop,
+        worker: Some(worker),
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.address);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub struct RawResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+impl RawResponse {
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+pub fn send_raw(address: SocketAddr, request: &str) -> RawResponse {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map_or(String::new(), |(_, body)| body.to_string());
+    RawResponse { status, body }
+}
+
+pub fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> RawResponse {
+    let mut text = format!("{method} {path} HTTP/1.1\r\n");
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+        text.push_str(&format!("Host: {address}\r\n"));
+    }
+    for (name, value) in headers {
+        text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(body) = body {
+        text.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    text.push_str("\r\n");
+    if let Some(body) = body {
+        text.push_str(body);
+    }
+    send_raw(address, &text)
+}

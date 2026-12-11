@@ -1,0 +1,288 @@
+mod support;
+
+use std::sync::Arc;
+
+use annona::daemon::{parse_hosts, parse_query, PollOutcome};
+use annona::error::Error;
+use annona::store::Store;
+use serde_json::{json, Value};
+use support::{fake_collector, fake_overview, request, send_raw, start_server, test_config};
+
+const TOKEN: &str = "secret-tok";
+
+fn authorized() -> Vec<(&'static str, &'static str)> {
+    vec![("Authorization", "Bearer secret-tok"), ("Content-Type", "application/json")]
+}
+
+fn secured_server() -> (tempfile::TempDir, support::TestServer) {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server(test_config(directory.path()), fake_collector(), TOKEN, None);
+    (directory, server)
+}
+
+#[test]
+fn health_hides_poller_details_when_token_is_set() {
+    let (_directory, server) = secured_server();
+    let response = request(server.address, "GET", "/health", &[], None);
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], "1.0.0");
+    assert!(body.get("poller").is_none());
+    assert!(body["uptime_sec"].as_f64().unwrap() >= 0.0);
+}
+
+#[test]
+fn health_shows_poller_when_unauthenticated_loopback() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server(test_config(directory.path()), fake_collector(), "", None);
+    let body = request(server.address, "GET", "/health", &[], None).json();
+    assert!(body.get("poller").is_some());
+}
+
+#[test]
+fn host_and_bearer_checks_gate_every_api_route() {
+    let (_directory, server) = secured_server();
+    let no_host = send_raw(server.address, "GET /api/status HTTP/1.1\r\nAuthorization: Bearer secret-tok\r\n\r\n");
+    assert_eq!(no_host.status, 400);
+    assert_eq!(no_host.json()["error"], "missing Host header");
+
+    let foreign = request(server.address, "GET", "/api/status", &[("Host", "evil.example"), ("Authorization", "Bearer secret-tok")], None);
+    assert_eq!(foreign.status, 403);
+    let foreign_with_port = request(server.address, "GET", "/api/status", &[("Host", "evil.example:8766"), ("Authorization", "Bearer secret-tok")], None);
+    assert_eq!(foreign_with_port.status, 403);
+    let ipv6 = request(server.address, "GET", "/api/history", &[("Host", "[::1]:8766"), ("Authorization", "Bearer secret-tok")], None);
+    assert_eq!(ipv6.status, 200);
+    let localhost = request(server.address, "GET", "/api/history", &[("Host", "LocalHost:1"), ("Authorization", "Bearer secret-tok")], None);
+    assert_eq!(localhost.status, 200);
+
+    assert_eq!(request(server.address, "GET", "/api/status", &[], None).status, 401);
+    assert_eq!(request(server.address, "GET", "/api/status", &[("Authorization", "Bearer wrong")], None).status, 401);
+    assert_eq!(request(server.address, "GET", "/api/status", &[("Authorization", "secret-tok")], None).status, 401);
+    assert_eq!(request(server.address, "GET", "/metrics", &[], None).status, 401);
+    assert_eq!(request(server.address, "POST", "/api/probe", &[], Some("{}")).status, 401);
+    assert_eq!(request(server.address, "GET", "/nope", &authorized(), None).status, 404);
+    assert_eq!(request(server.address, "PUT", "/api/status", &authorized(), None).status, 501);
+}
+
+#[test]
+fn wildcard_bind_accepts_lan_hosts_and_scrubs_collector_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let failing = Arc::new(|_: &annona::config::Config, _: &Store, _: bool| -> annona::error::Result<Value> {
+        Err(Error::runtime("Bearer sk-ant-api03-verysecretvalue12345"))
+    });
+    let hosts = vec!["0.0.0.0".to_string()];
+    let server = start_server(test_config(directory.path()), failing, "tok", Some(&hosts));
+    let response = request(
+        server.address,
+        "GET",
+        "/api/status?refresh=1",
+        &[("Host", "192.168.1.20:8766"), ("Authorization", "Bearer tok")],
+        None,
+    );
+    assert_eq!(response.status, 503);
+    assert!(!response.body.contains("sk-ant-api03-verysecretvalue12345"));
+    assert!(response.body.contains("[REDACTED]"));
+    let missing_host = send_raw(server.address, "GET /api/status HTTP/1.1\r\nAuthorization: Bearer tok\r\n\r\n");
+    assert_ne!(missing_host.status, 400);
+}
+
+#[test]
+fn browser_style_refresh_requests_are_blocked() {
+    let (_directory, server) = secured_server();
+    for extra in [("Origin", "https://evil.example"), ("Sec-Fetch-Dest", "image"), ("Sec-Fetch-Dest", "document"), ("Sec-Fetch-Dest", "script"), ("Sec-Fetch-Dest", "iframe"), ("Sec-Fetch-Site", "cross-site")] {
+        let mut headers = authorized();
+        headers.push(extra);
+        let response = request(server.address, "GET", "/api/status?refresh=1", &headers, None);
+        assert_eq!(response.status, 403, "{extra:?}");
+    }
+    let mut empty_origin = authorized();
+    empty_origin.push(("Sec-Fetch-Dest", "empty"));
+    assert_eq!(request(server.address, "GET", "/api/status?refresh=1", &empty_origin, None).status, 200);
+    let mut cached_with_origin = authorized();
+    cached_with_origin.push(("Origin", "https://evil.example"));
+    assert_eq!(request(server.address, "GET", "/api/status", &cached_with_origin, None).status, 200);
+}
+
+#[test]
+fn busy_poller_serves_cached_overview_flagged_in_progress() {
+    let (_directory, server) = secured_server();
+    fake_overview(&server.store, false);
+    let _held = server.context.poller.poll_lock.lock().unwrap();
+    let status = request(server.address, "GET", "/api/status?refresh=1", &authorized(), None);
+    assert_eq!(status.status, 200);
+    let body = status.json();
+    assert!(body.get("pools").is_some());
+    assert_eq!(body["poll_in_progress"], true);
+
+    let probe = request(server.address, "POST", "/api/probe", &authorized(), Some(r#"{"provider":"claude"}"#));
+    assert_eq!(probe.status, 200);
+    assert_eq!(probe.json()["status"], "poll_in_progress");
+    assert!(server.store.can_probe("claude", 300).unwrap().0);
+}
+
+#[test]
+fn busy_poller_without_cache_returns_503() {
+    let (_directory, server) = secured_server();
+    let _held = server.context.poller.poll_lock.lock().unwrap();
+    let response = request(server.address, "GET", "/api/status?refresh=1", &authorized(), None);
+    assert_eq!(response.status, 503);
+    assert_eq!(response.json()["error"], "poll_in_progress");
+}
+
+#[test]
+fn status_polls_when_cache_is_empty_and_serves_cache_afterwards() {
+    let (_directory, server) = secured_server();
+    let first = request(server.address, "GET", "/api/status", &authorized(), None);
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json()["pools"].as_array().unwrap().len(), 2);
+    let refreshed = request(server.address, "GET", "/api/status?refresh=true", &authorized(), None);
+    assert_eq!(refreshed.status, 200);
+    assert!(refreshed.json().get("poll_in_progress").is_none());
+}
+
+#[test]
+fn metrics_and_route_and_history_endpoints() {
+    let (_directory, server) = secured_server();
+    let metrics = request(server.address, "GET", "/metrics", &authorized(), None);
+    assert_eq!(metrics.status, 200);
+    assert!(metrics.body.contains("annona_pool_used_pct{pool=\"claude\",provider=\"claude\"} 40.0"));
+    assert!(metrics.body.contains("annona_colab_balance_cu 1500.0"));
+
+    let route = request(server.address, "GET", "/api/route?task_kind=CODE&urgency=normal", &authorized(), None);
+    assert_eq!(route.status, 200);
+    assert_eq!(route.json()["task_kind"], "code");
+    assert_eq!(route.json()["recommended"]["pool_id"], "claude");
+
+    let history = request(server.address, "GET", "/api/history?pool_id=claude&hours=24", &authorized(), None);
+    assert_eq!(history.status, 200);
+    let body = history.json();
+    assert_eq!(body["pool_id"], "claude");
+    assert_eq!(body["hours"], 24);
+    assert!(body["count"].as_i64().unwrap() >= 1);
+    assert_eq!(request(server.address, "GET", "/api/history?hours=abc", &authorized(), None).status, 400);
+    let clamped = request(server.address, "GET", "/api/history?hours=99999", &authorized(), None).json();
+    assert_eq!(clamped["hours"], 840);
+    let floor = request(server.address, "GET", "/api/history?hours=-5", &authorized(), None).json();
+    assert_eq!(floor["hours"], 1);
+    assert!(floor["pool_id"].is_null());
+}
+
+#[test]
+fn probe_cooldown_and_validation() {
+    let (_directory, server) = secured_server();
+    let ok = request(server.address, "POST", "/api/probe", &authorized(), Some(r#"{"provider":"claude"}"#));
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json()["status"], "ok");
+    let cooldown = request(server.address, "POST", "/api/probe", &authorized(), Some("{}"));
+    assert_eq!(cooldown.status, 200);
+    assert_eq!(cooldown.json()["status"], "cooldown");
+    assert!(cooldown.json()["cooldown_remaining_sec"].as_i64().unwrap() >= 1);
+    let bad = request(server.address, "POST", "/api/probe", &authorized(), Some(r#"{"provider":"grok"}"#));
+    assert_eq!(bad.status, 400);
+    assert_eq!(bad.json()["error"], "unsupported provider: grok");
+    let opencode = request(server.address, "POST", "/api/probe", &authorized(), Some(r#"{"provider":"OpenCode"}"#));
+    assert_eq!(opencode.status, 200);
+    assert_eq!(opencode.json()["status"], "ok");
+}
+
+#[test]
+fn post_body_rules() {
+    let (_directory, server) = secured_server();
+    let mut with_origin = authorized();
+    with_origin.push(("Origin", "https://evil.example"));
+    assert_eq!(request(server.address, "POST", "/api/probe", &with_origin, Some("{}")).status, 403);
+    let oversized = "x".repeat(16385);
+    assert_eq!(request(server.address, "POST", "/api/probe", &authorized(), Some(&oversized)).status, 400);
+    let at_limit = format!("{{\"note\":\"{}\"}}", "y".repeat(16384 - 11));
+    assert_eq!(at_limit.len(), 16384);
+    assert_eq!(request(server.address, "POST", "/api/probe", &authorized(), Some(&at_limit)).status, 200);
+    assert_eq!(request(server.address, "POST", "/api/probe", &authorized(), Some("[1]")).status, 400);
+    assert_eq!(request(server.address, "POST", "/api/probe", &authorized(), Some("{nope")).status, 400);
+    let bad_length = send_raw(
+        server.address,
+        "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: abc\r\n\r\n",
+    );
+    assert_eq!(bad_length.status, 400);
+    assert_eq!(bad_length.json()["error"], "invalid Content-Length");
+    let negative = send_raw(
+        server.address,
+        "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: -1\r\n\r\n",
+    );
+    assert_eq!(negative.status, 400);
+    assert_eq!(request(server.address, "POST", "/api/unknown", &authorized(), Some("{}")).status, 404);
+}
+
+#[test]
+fn anchor_endpoint_validates_and_applies() {
+    let (_directory, server) = secured_server();
+    let future = annona::util::format_utc_timestamp(annona::util::now_ts() + 72.0 * 3600.0);
+    let body = json!({"pool_id": "cursor-grok", "used_pct": 25.0, "resets_at": future}).to_string();
+    let response = request(server.address, "POST", "/api/anchor", &authorized(), Some(&body));
+    assert_eq!(response.status, 200);
+    let data = response.json();
+    assert_eq!(data["status"], "ok");
+    assert_eq!(data["anchor"]["used_pct"], 25.0);
+    let grok = data["overview"]["pools"].as_array().unwrap().iter().find(|pool| pool["pool_id"] == "cursor-grok").unwrap();
+    assert_eq!(grok["pacing"]["used_pct"], 25.0);
+
+    for invalid in [
+        json!({"pool_id": "", "used_pct": 25, "resets_at": future}),
+        json!({"pool_id": "x", "used_pct": "25", "resets_at": future}),
+        json!({"pool_id": "x", "used_pct": true, "resets_at": future}),
+        json!({"pool_id": "x", "used_pct": -1, "resets_at": future}),
+        json!({"pool_id": "x", "used_pct": 101, "resets_at": future}),
+        json!({"pool_id": "x", "used_pct": 5, "resets_at": "2001-01-01T00:00:00Z"}),
+        json!({"pool_id": "x", "used_pct": 5}),
+        json!({"pool_id": "x", "used_pct": 5, "resets_at": "garbage"}),
+    ] {
+        let rejected = request(server.address, "POST", "/api/anchor", &authorized(), Some(&invalid.to_string()));
+        assert_eq!(rejected.status, 400, "{invalid}");
+    }
+}
+
+#[test]
+fn poll_loop_reports_status_and_scrubs_failures() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path());
+    let store = Arc::new(Store::open(&config.db_path()).unwrap());
+    let failing = Arc::new(|_: &annona::config::Config, _: &Store, _: bool| -> annona::error::Result<Value> {
+        Err(Error::runtime("ya29.abcdefghijklmnopqrstuv"))
+    });
+    let poller = annona::daemon::PollLoop::new(config, store, failing);
+    match poller.poll_now(false) {
+        PollOutcome::Error(message) => assert!(message.contains("[REDACTED]")),
+        _ => panic!("expected error outcome"),
+    }
+    assert!(poller.status()["error"].is_string());
+    assert!(poller.status()["ts"].is_number());
+}
+
+#[test]
+fn poll_loop_start_polls_immediately_and_stops_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path());
+    let store = Arc::new(Store::open(&config.db_path()).unwrap());
+    let poller = annona::daemon::PollLoop::new(config, Arc::clone(&store), fake_collector());
+    poller.start();
+    for _ in 0..200 {
+        if store.load_latest_overview().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(store.load_latest_overview().unwrap().is_some());
+    poller.stop();
+}
+
+#[test]
+fn query_and_host_parsing() {
+    let query = parse_query("task_kind=code&urgency=&hours=2%34&flag&name=a+b%20c&bad=%zz");
+    assert!(query.contains(&("task_kind".to_string(), "code".to_string())));
+    assert!(query.contains(&("hours".to_string(), "24".to_string())));
+    assert!(query.contains(&("name".to_string(), "a b c".to_string())));
+    assert!(query.contains(&("bad".to_string(), "%zz".to_string())));
+    assert!(!query.iter().any(|(name, _)| name == "flag"));
+    assert_eq!(parse_hosts(" 127.0.0.1, ::1 ,,"), vec!["127.0.0.1", "::1"]);
+    assert_eq!(parse_hosts(""), vec!["127.0.0.1"]);
+}

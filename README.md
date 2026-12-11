@@ -24,7 +24,7 @@ Paid AI coding subscriptions reset on rolling 5-hour and weekly cycles. Leaving 
 
 ## Quick Start
 
-Requires Python 3.11+.
+Requires a stable Rust toolchain (`cargo`). The result is one native binary, `annona`, with no runtime dependencies.
 
 ```bash
 git clone https://github.com/Deikus-LXXVII/annona.git
@@ -33,6 +33,8 @@ cd annona
 annona status --refresh
 annona route --task-kind code
 ```
+
+`install.sh` builds `target/release/annona`, installs it to `~/.local/bin/annona`, links `annona-mcp` and `annona-daemon` to it, and runs `annona doctor`. The binary picks its role from the name it is started under: `annona-mcp` runs the stdio MCP server, `annona-daemon` runs the HTTP/Prometheus daemon, and `annona` runs the CLI.
 
 Start the dashboard/telemetry daemon (`127.0.0.1:8766`):
 
@@ -50,7 +52,26 @@ annona serve
 - `POST /api/probe` — cooldown-protected live refresh (`{"provider":"all"}`)
 - `POST /api/anchor` — set manual anchor (`{"pool_id":"cursor-grok","used_pct":40,"resets_at":"2026-12-14T08:00:00Z"}`)
 
-Non-loopback binds refuse to start without `ANNONA_TOKEN` (unless `ANNONA_ALLOW_UNAUTH_REMOTE=1` is set).
+Non-loopback binds refuse to start without `ANNONA_TOKEN` (unless `ANNONA_ALLOW_UNAUTH_REMOTE=1` is set). On macOS, `ANNONA_USE_KEYCHAIN=1` reads the token from the Keychain item `annona-token`. `ANNONA_HOST` accepts a comma-separated list of IPv4 and IPv6 addresses, and `ANNONA_PORT` defaults to `8766`.
+
+## Rate-limit guard and swarm split
+
+- **5-hour burn guard.** Annona measures the recent 5-hour window burn rate from stored snapshots (`five_hour_burn_pct_per_hour`, last 45 minutes, same 5-hour cycle) and reports `minutes_to_5h_cap` (time to `90%`). When a pool is at `55%` or more of its 5-hour window and projects `90%` within 20 minutes, it switches to `CONSERVE`/`ECONOMY` (`max_subagents: 5`) before a large swarm triggers a hard cooldown.
+- **`swarm_split`.** When two or more pools are in `BURN` and can dispatch, `annona_status` (`summary.swarm_split`) and `annona_route` return an advisory map `pool_id -> weight_pct`, proportional to `(100 - five_hour_used_pct) * max(1, gap_pct)`, so an orchestrator can spread a large swarm across pools.
+
+## Local Unix socket
+
+`annona-daemon` also listens on `$ANNONA_DATA_DIR/daemon.sock` (default `~/.local/share/annona/daemon.sock`, mode `0600`, stale socket replaced on start, removed on shutdown). The socket needs no bearer token because only the owning user can open it. `annona-mcp` uses the socket for `annona_status`, `annona_route`, and `annona_history`, so it does not open SQLite in every MCP process, and it falls back to direct SQLite access when the daemon is offline. `annona_probe` and `annona_anchor` always run directly.
+
+## Development
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+```
+
+The SQLite state lives in `~/.local/share/annona/state.sqlite` (`ANNONA_DATA_DIR` overrides it). The schema is unchanged from the 0.1 Python release, so an existing database keeps working.
 
 ## Agent Integration (MCP)
 

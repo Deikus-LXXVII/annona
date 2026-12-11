@@ -1,0 +1,119 @@
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use annona::daemon::{bind_unix_socket, serve_unix};
+use annona::ipc::{encode_query_component, get_json};
+use annona::mcp::{handle_request, McpContext};
+use serde_json::{json, Value};
+use support::{fake_collector, start_server, test_config, TestServer};
+
+struct SocketServer {
+    _server: TestServer,
+    stop: Arc<AtomicBool>,
+    path: std::path::PathBuf,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for SocketServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.path);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn start_socket_server(directory: &std::path::Path, token: &str) -> SocketServer {
+    let config = test_config(directory);
+    let path = config.socket_path();
+    let server = start_server(config, fake_collector(), token, None);
+    let listener = bind_unix_socket(&path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let context = Arc::clone(&server.context);
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || serve_unix(listener, context, worker_stop));
+    SocketServer {
+        _server: server,
+        stop,
+        path,
+        worker: Some(worker),
+    }
+}
+
+fn call(context: &McpContext, name: &str, arguments: Value) -> Value {
+    let response = handle_request(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+        context,
+    )
+    .unwrap();
+    serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn socket_is_private_and_skips_token_and_host_checks() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_socket_server(directory.path(), "secret-token");
+    let mode = std::fs::metadata(&server.path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let overview = get_json(&server.path, "/api/status").unwrap().expect("daemon answers");
+    assert!(overview["pools"].is_array());
+    let route = get_json(&server.path, "/api/route?task_kind=code&urgency=normal")
+        .unwrap()
+        .unwrap();
+    assert_eq!(route["task_kind"], "code");
+    assert!(route["swarm_split"].is_object());
+}
+
+#[test]
+fn offline_socket_reports_none_and_errors_surface_as_runtime_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(get_json(&directory.path().join("missing.sock"), "/api/status").unwrap().is_none());
+    let server = start_socket_server(directory.path(), "");
+    let error = get_json(&server.path, "/api/unknown").unwrap_err();
+    assert!(error.describe().contains("not found"), "{}", error.describe());
+}
+
+#[test]
+fn bind_replaces_stale_socket_and_refuses_regular_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("daemon.sock");
+    drop(bind_unix_socket(&path).unwrap());
+    assert!(path.exists());
+    drop(bind_unix_socket(&path).unwrap());
+    let regular = directory.path().join("regular.sock");
+    std::fs::write(&regular, "data").unwrap();
+    assert!(bind_unix_socket(&regular).is_err());
+    assert_eq!(std::fs::read_to_string(&regular).unwrap(), "data");
+}
+
+#[test]
+fn mcp_prefers_the_daemon_socket_and_falls_back_to_direct_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    let failing: Arc<annona::collectors::CollectorFn> =
+        Arc::new(|_config, _store, _probe| Err(annona::error::Error::runtime("direct collector must not run")));
+    let config = test_config(directory.path());
+    {
+        let _server = start_socket_server(directory.path(), "");
+        let context = McpContext::new(config.clone()).with_collector(Arc::clone(&failing));
+        let status = call(&context, "annona_status", json!({}));
+        assert!(status["pools"].is_array(), "{status}");
+        let route = call(&context, "annona_route", json!({"task_kind": "review"}));
+        assert_eq!(route["task_kind"], "review");
+        let history = call(&context, "annona_history", json!({"hours": 24}));
+        assert_eq!(history["hours"], 24);
+    }
+    let direct = McpContext::new(config).with_collector(fake_collector());
+    let status = call(&direct, "annona_status", json!({}));
+    assert!(status["pools"].is_array(), "{status}");
+}
+
+#[test]
+fn query_components_are_percent_encoded() {
+    assert_eq!(encode_query_component("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    assert_eq!(encode_query_component("antigravity-3p_1.0~x"), "antigravity-3p_1.0~x");
+}

@@ -1,0 +1,37 @@
+[package]
+name = "annona"
+version = "1.0.0"
+edition = "2021"
+description = "Subscription quota pacing governor, provider router, Prometheus exporter, and MCP server for AI coding agents."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Deikus-LXXVII/annona"
+keywords = ["quota", "pacing", "mcp", "prometheus", "coding-agents"]
+rust-version = "1.85"
+
+[lib]
+name = "annona"
+path = "src/lib.rs"
+
+[[bin]]
+name = "annona"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+jiff = "1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ctrlc = { version = "3", features = ["termination"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1
+panic = "unwind"

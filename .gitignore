@@ -1,14 +1,4 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
-.eggs/
-build/
-dist/
-.venv/
-venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
+target/
 .DS_Store
 .env
 .env.*
@@ -16,3 +6,6 @@ venv/
 *.sqlite-wal
 *.sqlite-shm
 *.log
+build/
+*.egg-info/
+__pycache__/

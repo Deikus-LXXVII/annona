@@ -2,25 +2,22 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_DIR="${ANNONA_VENV:-$HOME/.local/share/annona-venv}"
-BIN_DIR="$HOME/.local/bin"
+BIN_DIR="${ANNONA_BIN_DIR:-$HOME/.local/bin}"
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo is required: install Rust from https://rustup.rs" >&2
+  exit 1
+fi
 
 mkdir -p "$BIN_DIR"
 
-if command -v uv >/dev/null 2>&1; then
-  uv venv --allow-existing "$VENV_DIR"
-  uv pip install --python "$VENV_DIR/bin/python" --reinstall "$SCRIPT_DIR"
-else
-  PYTHON_BIN="${PYTHON:-python3}"
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
-  "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
-  "$VENV_DIR/bin/pip" install --force-reinstall "$SCRIPT_DIR"
-fi
+(cd "$SCRIPT_DIR" && cargo build --release --locked)
 
-for cmd in annona annona-mcp annona-daemon; do
-  if [ -x "$VENV_DIR/bin/$cmd" ]; then
-    ln -sf "$VENV_DIR/bin/$cmd" "$BIN_DIR/$cmd"
-  fi
+install -m 0755 "$SCRIPT_DIR/target/release/annona" "$BIN_DIR/annona.new"
+mv -f "$BIN_DIR/annona.new" "$BIN_DIR/annona"
+
+for cmd in annona-mcp annona-daemon; do
+  ln -sfn annona "$BIN_DIR/$cmd"
 done
 
 "$BIN_DIR/annona" doctor
