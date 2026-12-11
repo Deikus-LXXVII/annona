@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::httpclient;
-use crate::util::truncate_chars;
+use crate::util::{scrub_text, truncate_chars};
 use crate::{REPOSITORY, VERSION};
 
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
@@ -136,7 +136,7 @@ fn update_checkout(root: &Path, tag: &str, expected_sha: &str) -> Result<Value> 
     let root_text = root.to_string_lossy().into_owned();
     let status = run("git", &["-C", &root_text, "status", "--porcelain"], None)?;
     if !status.success {
-        return Err(Error::runtime(format!("git status failed: {}", status.stderr)));
+        return Err(Error::runtime(format!("git status failed: {}", scrub_text(&status.stderr))));
     }
     if !status.stdout.is_empty() {
         return Err(Error::runtime(
@@ -148,7 +148,7 @@ fn update_checkout(root: &Path, tag: &str, expected_sha: &str) -> Result<Value> 
     let refspec = format!("refs/tags/{tag}:refs/tags/{tag}");
     let fetch = run("git", &["-C", &root_text, "fetch", "origin", &refspec], None)?;
     if !fetch.success {
-        return Err(Error::runtime(format!("git fetch tag {tag} failed: {}", fetch.stderr)));
+        return Err(Error::runtime(format!("git fetch tag {tag} failed: {}", scrub_text(&fetch.stderr))));
     }
     let verify_ref = format!("refs/tags/{tag}^{{commit}}");
     let verify = run("git", &["-C", &root_text, "rev-parse", "--verify", &verify_ref], None)?;
@@ -161,14 +161,14 @@ fn update_checkout(root: &Path, tag: &str, expected_sha: &str) -> Result<Value> 
     }
     let merge = run("git", &["-C", &root_text, "merge", "--ff-only", expected_sha], None)?;
     if !merge.success {
-        return Err(Error::runtime(format!("git merge --ff-only {tag} failed: {}", merge.stderr)));
+        return Err(Error::runtime(format!("git merge --ff-only {tag} failed: {}", scrub_text(&merge.stderr))));
     }
     let build = run("cargo", &["build", "--release", "--locked"], Some(root))?;
     if !build.success {
         if !previous_sha.is_empty() {
             let _ = run("git", &["-C", &root_text, "reset", "--hard", &previous_sha], None);
         }
-        let detail = truncate_chars(format!("{}\n{}", build.stdout, build.stderr).trim(), 400);
+        let detail = truncate_chars(&scrub_text(format!("{}\n{}", build.stdout, build.stderr).trim()), 400);
         return Err(Error::runtime(format!("cargo build failed (rolled back): {detail}")));
     }
     Ok(json!({"updated": true, "method": "git_tag_sha", "from": VERSION, "to": tag, "commit": expected_sha}))
@@ -194,7 +194,7 @@ fn install_commit(repo: &str, tag: &str, expected_sha: &str) -> Result<Value> {
         None,
     )?;
     if !install.success {
-        let detail = truncate_chars(format!("{}\n{}", install.stdout, install.stderr).trim(), 400);
+        let detail = truncate_chars(&scrub_text(format!("{}\n{}", install.stdout, install.stderr).trim()), 400);
         return Err(Error::runtime(format!("cargo install failed: {detail}")));
     }
     Ok(json!({"updated": true, "method": "cargo_install_commit_sha", "from": VERSION, "to": tag, "commit": expected_sha}))

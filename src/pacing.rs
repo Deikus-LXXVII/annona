@@ -354,7 +354,7 @@ fn observe_only_pacing(
     five_hour_burn: Option<f64>,
     now: f64,
 ) -> Value {
-    let five_h_clamped = five_hour_used.map(|value| value.clamp(0.0, 100.0));
+    let five_h_clamped = five_hour_used.map(|value| round_to(value.clamp(0.0, 100.0), 2));
     let (operating_mode, policy) = build_subagent_policy("OBSERVE_ONLY", None, Some(0));
     let five_hour_countdown = five_hour_reset
         .filter(|reset| *reset != 0.0 && *reset > now)
@@ -369,7 +369,7 @@ fn observe_only_pacing(
         "gap_pct": Value::Null,
         "hours_until_reset": Value::Null,
         "countdown": "unknown",
-        "five_hour_used_pct": optional_number(five_h_clamped.map(|value| round_to(value, 2))),
+        "five_hour_used_pct": optional_number(five_h_clamped),
         "five_hour_countdown": five_hour_countdown,
         "five_hour_burn_pct_per_hour": optional_number(five_hour_burn.map(|value| round_to(value, 3))),
         "minutes_to_5h_cap": optional_number(minutes_to_five_hour_cap(five_h_clamped, five_hour_burn)),
@@ -435,7 +435,7 @@ pub fn evaluate_pool_pacing(input: &PacingInput) -> Value {
     };
 
     let remaining_pct = round_to((100.0 - clamped_used).max(0.0), 2);
-    let five_h = five_h_num.map(|value| value.clamp(0.0, 100.0));
+    let five_h = five_h_num.map(|value| round_to(value.clamp(0.0, 100.0), 2));
 
     let mut seconds_until_reset = None;
     let mut hours_until_reset = None;
@@ -508,7 +508,7 @@ pub fn evaluate_pool_pacing(input: &PacingInput) -> Value {
         "gap_pct": optional_number(gap_pct),
         "hours_until_reset": optional_number(hours_until_reset),
         "countdown": format_countdown(seconds_until_reset),
-        "five_hour_used_pct": optional_number(five_h.map(|value| round_to(value, 2))),
+        "five_hour_used_pct": optional_number(five_h),
         "five_hour_countdown": (five_hour_wait > 0).then(|| format_countdown(Some(five_hour_wait as f64))),
         "five_hour_burn_pct_per_hour": optional_number(five_hour_burn.map(|value| round_to(value, 3))),
         "minutes_to_5h_cap": optional_number(minutes_to_five_hour_cap(five_h, five_hour_burn)),
@@ -801,8 +801,13 @@ pub fn compute_swarm_split(pools: &[Value]) -> Value {
                 return None;
             }
             let pool_id = pool.get("pool_id").and_then(Value::as_str)?;
-            let headroom = (100.0 - finite_float(pacing.get("five_hour_used_pct")).unwrap_or(0.0)).max(0.0);
-            let gap = finite_float(pacing.get("gap_pct")).unwrap_or(0.0).max(1.0);
+            let five_h = finite_float(pacing.get("five_hour_used_pct"))
+                .unwrap_or(0.0)
+                .clamp(0.0, 100.0);
+            let headroom = (100.0 - five_h).max(0.0);
+            let gap = finite_float(pacing.get("gap_pct"))
+                .unwrap_or(0.0)
+                .clamp(1.0, 100.0);
             Some((pool_id.to_string(), headroom * gap))
         })
         .collect();

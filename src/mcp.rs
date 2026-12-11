@@ -181,7 +181,7 @@ fn compact_pool(pool: &Value) -> Value {
     Value::Object(out)
 }
 
-fn compact_overview(overview: &Value) -> Value {
+pub fn compact_overview(overview: &Value) -> Value {
     let no_pools = Vec::new();
     let pools = overview
         .get("pools")
@@ -198,6 +198,9 @@ fn compact_overview(overview: &Value) -> Value {
     );
     if let Some(colab) = overview.get("colab").filter(|value| truthy(value)) {
         out.insert("colab".to_string(), colab.clone());
+    }
+    if truthy_optional(overview.get("poll_in_progress")) {
+        out.insert("poll_in_progress".to_string(), Value::Bool(true));
     }
     Value::Object(out)
 }
@@ -228,7 +231,7 @@ fn compact_recommendation(recommended: &Value) -> Value {
     })
 }
 
-fn compact_route(route: &Value) -> Value {
+pub fn compact_route(route: &Value) -> Value {
     let recommended = route
         .get("recommended")
         .filter(|value| value.is_object())
@@ -501,27 +504,29 @@ fn execute_tool(context: &McpContext, store: &Store, name: &str, arguments: &Map
 fn daemon_tool(context: &McpContext, name: &str, arguments: &Map<String, Value>) -> Result<Option<Value>> {
     let socket = context.config.socket_path();
     let verbose = flag(arguments, "verbose");
+    let compact_suffix = if verbose { "" } else { "&compact=1" };
     match name {
         "annona_status" => {
-            let target = if flag(arguments, "refresh") {
-                "/api/status?refresh=1"
-            } else {
-                "/api/status"
+            let target = match (flag(arguments, "refresh"), verbose) {
+                (true, true) => "/api/status?refresh=1",
+                (true, false) => "/api/status?refresh=1&compact=1",
+                (false, true) => "/api/status",
+                (false, false) => "/api/status?compact=1",
             };
-            Ok(ipc::get_json(&socket, target)?
-                .map(|raw| if verbose { raw } else { compact_overview(&raw) }))
+            ipc::get_json(&socket, target)
         }
         "annona_route" => {
-            if flag(arguments, "refresh") && ipc::get_json(&socket, "/api/status?refresh=1")?.is_none() {
+            if flag(arguments, "refresh")
+                && ipc::get_json(&socket, "/api/status?refresh=1&compact=1")?.is_none()
+            {
                 return Ok(None);
             }
             let target = format!(
-                "/api/route?task_kind={}&urgency={}",
+                "/api/route?task_kind={}&urgency={}{compact_suffix}",
                 ipc::encode_query_component(text_argument(arguments, "task_kind", "general")),
                 ipc::encode_query_component(text_argument(arguments, "urgency", "normal")),
             );
-            Ok(ipc::get_json(&socket, &target)?
-                .map(|route| if verbose { route } else { compact_route(&route) }))
+            ipc::get_json(&socket, &target)
         }
         "annona_history" => {
             let hours = arguments.get("hours").and_then(Value::as_i64).unwrap_or(168);
@@ -530,6 +535,19 @@ fn daemon_tool(context: &McpContext, name: &str, arguments: &Map<String, Value>)
                 ipc::encode_query_component(text_argument(arguments, "pool_id", "").trim()),
             );
             ipc::get_json(&socket, &target)
+        }
+        "annona_probe" => {
+            let body = json!({"provider": text_argument(arguments, "provider", "all")});
+            ipc::post_json(&socket, "/api/probe?compact=1", &body)
+        }
+        "annona_anchor" => {
+            let body = json!({
+                "pool_id": text_argument(arguments, "pool_id", "").trim(),
+                "used_pct": arguments.get("used_pct").cloned().unwrap_or(Value::Null),
+                "resets_at": arguments.get("resets_at").cloned().unwrap_or(Value::Null),
+                "note": text_argument(arguments, "note", ""),
+            });
+            ipc::post_json(&socket, "/api/anchor?compact=1", &body)
         }
         _ => Ok(None),
     }
@@ -543,7 +561,7 @@ pub fn call_tool(context: &McpContext, name: &Value, arguments: &Value) -> Resul
     let validated = validate_args(tool, arguments).map_err(Error::value)?;
     let tool_name = name.as_str().unwrap_or("");
     if context.prefer_daemon {
-        if let Ok(Some(data)) = daemon_tool(context, tool_name, &validated) {
+        if let Some(data) = daemon_tool(context, tool_name, &validated)? {
             return text_result(&data);
         }
     }

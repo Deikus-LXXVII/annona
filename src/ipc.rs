@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -10,6 +11,23 @@ use crate::error::{Error, Result};
 const CONNECT_READ_TIMEOUT: Duration = Duration::from_secs(180);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
+extern "C" {
+    fn geteuid() -> u32;
+}
+
+fn current_euid() -> u32 {
+    unsafe { geteuid() }
+}
+
+fn verify_private_socket(socket_path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(socket_path) else {
+        return false;
+    };
+    metadata.file_type().is_socket()
+        && metadata.uid() == current_euid()
+        && (metadata.mode() & 0o077) == 0
+}
 
 pub fn encode_query_component(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len());
@@ -23,20 +41,47 @@ pub fn encode_query_component(text: &str) -> String {
     encoded
 }
 
-pub fn get_json(socket_path: &Path, target: &str) -> Result<Option<Value>> {
+fn request_json(
+    socket_path: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&Value>,
+) -> Result<Option<Value>> {
+    if !verify_private_socket(socket_path) {
+        return Ok(None);
+    }
     let mut stream = match UnixStream::connect(socket_path) {
         Ok(stream) => stream,
         Err(_) => return Ok(None),
     };
     stream.set_read_timeout(Some(CONNECT_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
+    let payload = match body {
+        Some(value) => serde_json::to_vec(value)?,
+        None => Vec::new(),
+    };
+    let head = if body.is_some() {
+        format!(
+            "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+    } else {
+        format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    };
+    if stream.write_all(head.as_bytes()).is_err() || (!payload.is_empty() && stream.write_all(&payload).is_err()) {
         return Ok(None);
     }
     let mut raw = Vec::new();
     stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw)?;
     parse_response(&raw).map(Some)
+}
+
+pub fn get_json(socket_path: &Path, target: &str) -> Result<Option<Value>> {
+    request_json(socket_path, "GET", target, None)
+}
+
+pub fn post_json(socket_path: &Path, target: &str, body: &Value) -> Result<Option<Value>> {
+    request_json(socket_path, "POST", target, Some(body))
 }
 
 fn parse_response(raw: &[u8]) -> Result<Value> {

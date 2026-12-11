@@ -329,7 +329,7 @@ fn run_update(parsed: &ParsedArgs) -> Result<()> {
 }
 
 fn command_failure(error: &Error) -> i32 {
-    eprintln!("error: {}", error.describe());
+    eprintln!("error: {}", crate::util::scrub_text(&error.describe()));
     1
 }
 

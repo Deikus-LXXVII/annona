@@ -1,6 +1,6 @@
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -106,10 +106,40 @@ fn mcp_prefers_the_daemon_socket_and_falls_back_to_direct_mode() {
         assert_eq!(route["task_kind"], "review");
         let history = call(&context, "annona_history", json!({"hours": 24}));
         assert_eq!(history["hours"], 24);
+        let probe = call(&context, "annona_probe", json!({"provider": "antigravity"}));
+        assert_eq!(probe["status"], "ok");
+        assert!(probe["overview"]["pools"].is_array());
+        let anchor = call(
+            &context,
+            "annona_anchor",
+            json!({
+                "pool_id": "claude",
+                "used_pct": 42.0,
+                "resets_at": "2099-01-01T00:00:00Z",
+                "note": "via socket",
+            }),
+        );
+        assert_eq!(anchor["anchor"]["pool_id"], "claude");
+        assert!(anchor["overview"]["pools"].is_array());
     }
     let direct = McpContext::new(config).with_collector(fake_collector());
     let status = call(&direct, "annona_status", json!({}));
     assert!(status["pools"].is_array(), "{status}");
+}
+
+#[test]
+fn ipc_rejects_symlink_and_group_accessible_sockets() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_socket_server(directory.path(), "");
+    let link_path = directory.path().join("link.sock");
+    symlink(&server.path, &link_path).unwrap();
+    assert!(get_json(&link_path, "/api/status").unwrap().is_none());
+
+    std::fs::set_permissions(&server.path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    assert!(get_json(&server.path, "/api/status").unwrap().is_none());
+
+    std::fs::set_permissions(&server.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(get_json(&server.path, "/api/status").unwrap().is_some());
 }
 
 #[test]

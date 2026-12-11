@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use crate::collectors::{default_collector, read_keychain_secret, CollectorFn};
 use crate::config::Config;
 use crate::error::Error;
+use crate::mcp::{compact_overview, compact_route};
 use crate::metrics::render_prometheus_metrics;
 use crate::pacing::recommend_routing_with_split;
 use crate::store::Store;
@@ -426,10 +427,23 @@ fn latest_or_poll(context: &ServerContext) -> Reply<Value> {
     }
 }
 
+fn query_flag<R>(request: &Request<R>, key: &str) -> bool {
+    request
+        .query_value(key)
+        .is_some_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn maybe_compact_overview(overview: Value, compact: bool) -> Value {
+    if compact && overview.is_object() {
+        compact_overview(&overview)
+    } else {
+        overview
+    }
+}
+
 fn handle_status<R>(context: &ServerContext, request: &Request<R>) -> Reply<Response> {
-    let refresh = request
-        .query_value("refresh")
-        .is_some_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true" | "yes"));
+    let refresh = query_flag(request, "refresh");
+    let compact = query_flag(request, "compact");
     if refresh {
         let fetch_site = request.header("sec-fetch-site").unwrap_or("").trim().to_lowercase();
         let fetch_dest = request.header("sec-fetch-dest").unwrap_or("").trim().to_lowercase();
@@ -450,11 +464,13 @@ fn handle_status<R>(context: &ServerContext, request: &Request<R>) -> Reply<Resp
         }
     };
     Ok(match outcome {
-        PollOutcome::Overview(overview) => json_response(200, &overview),
+        PollOutcome::Overview(overview) => {
+            json_response(200, &maybe_compact_overview(overview, compact))
+        }
         PollOutcome::Error(message) => error_response(503, &message),
         PollOutcome::InProgress(Some(Value::Object(mut cached))) => {
             cached.insert("poll_in_progress".to_string(), Value::Bool(true));
-            json_response(200, &Value::Object(cached))
+            json_response(200, &maybe_compact_overview(Value::Object(cached), compact))
         }
         PollOutcome::InProgress(_) => error_response(503, "poll_in_progress"),
     })
@@ -513,10 +529,13 @@ fn handle_get<R>(context: &ServerContext, request: &Request<R>) -> Reply<Respons
         "/api/route" => {
             let task_kind = request.query_value("task_kind").unwrap_or("general").trim().to_lowercase();
             let urgency = request.query_value("urgency").unwrap_or("normal").trim().to_lowercase();
+            let compact = query_flag(request, "compact");
             let overview = latest_or_poll(context)?;
             let no_pools = Vec::new();
             let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
-            Ok(json_response(200, &recommend_routing_with_split(pools, &task_kind, &urgency)))
+            let route = recommend_routing_with_split(pools, &task_kind, &urgency);
+            let payload = if compact { compact_route(&route) } else { route };
+            Ok(json_response(200, &payload))
         }
         "/api/history" => handle_history(context, request),
         _ => Ok(error_response(404, "not found")),
@@ -554,7 +573,7 @@ fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Valu
     }
 }
 
-fn handle_probe(context: &ServerContext, body: &Value) -> Reply<Response> {
+fn handle_probe(context: &ServerContext, body: &Value, compact: bool) -> Reply<Response> {
     let provider = display_or(body.get("provider"), "all").trim().to_lowercase();
     if !matches!(provider.as_str(), "all" | "claude" | "antigravity" | "opencode") {
         return Ok(error_response(400, &format!("unsupported provider: {provider}")));
@@ -576,7 +595,7 @@ fn handle_probe(context: &ServerContext, body: &Value) -> Reply<Response> {
                 &json!({
                     "status": "cooldown",
                     "cooldown_remaining_sec": outcome.wait_sec,
-                    "overview": overview,
+                    "overview": maybe_compact_overview(overview, compact),
                 }),
             ));
         }
@@ -592,15 +611,17 @@ fn handle_probe(context: &ServerContext, body: &Value) -> Reply<Response> {
     match context.poller.poll_now(want_claude) {
         PollOutcome::InProgress(overview) => {
             restore();
-            Ok(json_response(200, &PollOutcome::InProgress(overview).into_value()))
+            let compacted = overview.map(|value| maybe_compact_overview(value, compact));
+            Ok(json_response(200, &PollOutcome::InProgress(compacted).into_value()))
         }
         PollOutcome::Error(message) => {
             restore();
             Ok(error_response(503, &message))
         }
-        PollOutcome::Overview(overview) => {
-            Ok(json_response(200, &json!({"status": "ok", "overview": overview})))
-        }
+        PollOutcome::Overview(overview) => Ok(json_response(
+            200,
+            &json!({"status": "ok", "overview": maybe_compact_overview(overview, compact)}),
+        )),
     }
 }
 
@@ -612,7 +633,7 @@ fn valid_used_pct(value: Option<&Value>) -> Option<f64> {
     (0.0..=100.0).contains(&number).then_some(number)
 }
 
-fn handle_anchor(context: &ServerContext, body: &Value) -> Reply<Response> {
+fn handle_anchor(context: &ServerContext, body: &Value, compact: bool) -> Reply<Response> {
     let pool_id = display_or(body.get("pool_id"), "").trim().to_string();
     let resets_at = parse_iso_timestamp(body.get("resets_at"));
     let note = truncate_chars(&display_or(body.get("note"), ""), 200);
@@ -638,12 +659,17 @@ fn handle_anchor(context: &ServerContext, body: &Value) -> Reply<Response> {
             &json!({
                 "status": "poll_in_progress",
                 "anchor": anchor,
-                "overview": overview.unwrap_or(Value::Null),
+                "overview": overview.map_or(Value::Null, |value| maybe_compact_overview(value, compact)),
             }),
         ),
-        PollOutcome::Overview(overview) => {
-            json_response(200, &json!({"status": "ok", "anchor": anchor, "overview": overview}))
-        }
+        PollOutcome::Overview(overview) => json_response(
+            200,
+            &json!({
+                "status": "ok",
+                "anchor": anchor,
+                "overview": maybe_compact_overview(overview, compact),
+            }),
+        ),
     })
 }
 
@@ -659,9 +685,10 @@ fn handle_post<R: Read>(context: &ServerContext, request: &mut Request<R>) -> Re
         Ok(body) => body,
         Err(message) => return Ok(error_response(400, &message)),
     };
+    let compact = query_flag(request, "compact");
     match request.path.as_str() {
-        "/api/probe" => handle_probe(context, &body),
-        "/api/anchor" => handle_anchor(context, &body),
+        "/api/probe" => handle_probe(context, &body, compact),
+        "/api/anchor" => handle_anchor(context, &body, compact),
         _ => Ok(error_response(404, "not found")),
     }
 }

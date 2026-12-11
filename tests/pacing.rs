@@ -414,3 +414,38 @@ fn swarm_split_is_empty_without_two_burning_pools() {
     assert!(single.as_object().unwrap().is_empty());
     assert!(compute_swarm_split(&[]).as_object().unwrap().is_empty());
 }
+
+#[test]
+fn five_hour_thresholds_match_rounded_published_percentage() {
+    let near_75 = guarded(74.996, Some(30.0));
+    assert_eq!(float(&near_75["five_hour_used_pct"]), 75.0);
+    assert_eq!(near_75["mode"], "CONSERVE");
+    assert_eq!(near_75["max_subagents"], 5);
+
+    let near_55 = guarded(54.996, Some(200.0));
+    assert_eq!(float(&near_55["five_hour_used_pct"]), 55.0);
+    assert_eq!(near_55["mode"], "CONSERVE");
+    assert_eq!(near_55["max_subagents"], 5);
+
+    let near_90 = guarded(89.996, Some(100.0));
+    assert_eq!(float(&near_90["five_hour_used_pct"]), 90.0);
+    assert_eq!(near_90["mode"], "COOLDOWN");
+    assert_eq!(near_90["can_dispatch"], false);
+}
+
+#[test]
+fn swarm_split_clamps_extreme_out_of_range_inputs() {
+    let split = compute_swarm_split(&[
+        json!({
+            "pool_id": "a",
+            "pacing": {"operating_mode": "BURN", "can_dispatch": true, "five_hour_used_pct": -1e308, "gap_pct": 1e308},
+        }),
+        json!({
+            "pool_id": "b",
+            "pacing": {"operating_mode": "BURN", "can_dispatch": true, "five_hour_used_pct": 0.0, "gap_pct": 100.0},
+        }),
+    ]);
+    let object = split.as_object().unwrap();
+    assert_eq!(float(&object["a"]), 50.0);
+    assert_eq!(float(&object["b"]), 50.0);
+}
