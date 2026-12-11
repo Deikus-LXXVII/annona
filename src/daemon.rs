@@ -586,18 +586,43 @@ fn handle_probe(context: &ServerContext, body: &Value, compact: bool) -> Reply<R
             .claim_probe("claude", context.config.probe_cooldown_sec)
             .map_err(internal_error)?;
         if !outcome.allowed {
-            let overview = match context.store.load_latest_overview().map_err(internal_error)? {
-                Some(cached) => cached,
-                None => context.poller.poll_now(false).into_value(),
-            };
-            return Ok(json_response(
-                200,
-                &json!({
-                    "status": "cooldown",
-                    "cooldown_remaining_sec": outcome.wait_sec,
-                    "overview": maybe_compact_overview(overview, compact),
-                }),
-            ));
+            if let Some(cached) = context.store.load_latest_overview().map_err(internal_error)? {
+                return Ok(json_response(
+                    200,
+                    &json!({
+                        "status": "cooldown",
+                        "cooldown_remaining_sec": outcome.wait_sec,
+                        "overview": maybe_compact_overview(cached, compact),
+                    }),
+                ));
+            }
+            return Ok(match context.poller.poll_now(false) {
+                PollOutcome::Overview(overview) => json_response(
+                    200,
+                    &json!({
+                        "status": "cooldown",
+                        "cooldown_remaining_sec": outcome.wait_sec,
+                        "overview": maybe_compact_overview(overview, compact),
+                    }),
+                ),
+                PollOutcome::InProgress(overview) => json_response(
+                    200,
+                    &json!({
+                        "status": "cooldown",
+                        "cooldown_remaining_sec": outcome.wait_sec,
+                        "poll_in_progress": true,
+                        "overview": overview.map_or(Value::Null, |value| maybe_compact_overview(value, compact)),
+                    }),
+                ),
+                PollOutcome::Error(message) => json_response(
+                    503,
+                    &json!({
+                        "status": "cooldown",
+                        "cooldown_remaining_sec": outcome.wait_sec,
+                        "error": message,
+                    }),
+                ),
+            });
         }
         claim = Some(outcome);
     }

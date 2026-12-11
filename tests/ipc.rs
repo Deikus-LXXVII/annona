@@ -143,6 +143,38 @@ fn ipc_rejects_symlink_and_group_accessible_sockets() {
 }
 
 #[test]
+fn probe_cooldown_without_snapshot_propagates_collector_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path());
+    let path = config.socket_path();
+    let failing: Arc<annona::collectors::CollectorFn> =
+        Arc::new(|_config, _store, _probe| Err(annona::error::Error::runtime("collector down")));
+    let server = start_server(config.clone(), failing, "", None);
+    let claim = server.context.store.claim_probe("claude", 600).unwrap();
+    assert!(claim.allowed);
+    let listener = bind_unix_socket(&path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let context = Arc::clone(&server.context);
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || serve_unix(listener, context, worker_stop));
+    let _guard = SocketServer {
+        _server: server,
+        stop,
+        path: path.clone(),
+        worker: Some(worker),
+    };
+    let mcp_context = McpContext::new(config);
+    let response = handle_request(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "annona_probe", "arguments": {"provider": "claude"}}}),
+        &mcp_context,
+    )
+    .unwrap();
+    assert_eq!(response["result"]["isError"], true);
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("collector down"), "{text}");
+}
+
+#[test]
 fn query_components_are_percent_encoded() {
     assert_eq!(encode_query_component("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
     assert_eq!(encode_query_component("antigravity-3p_1.0~x"), "antigravity-3p_1.0~x");
