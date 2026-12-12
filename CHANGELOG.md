@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+
+- Added `pstack 0.9.185` role-based routing (`role`: `feature`, `refactoring`, `bug-fix`, `perf-issue`, `hillclimb`, `judgment`, `strongest-judgment`, `thermos`, `no-comments`, `swarm`, `arena`, `interrogate`, `review`, `research`, `general`) alongside backward-compatible `task_kind` and `urgency` across `annona_route` (MCP), `/api/route` (HTTP), and `annona route` (CLI).
+- Added explicit `importance` (`normal`, `high`, `critical`) with quality-first routing: high and critical tasks stay on their best-fit model family (for example, Claude / `antigravity-3p` for critical code, bug fixes, and architecture) even in `ECONOMY` (`offload_suppressed: true`), and hold on `COOLDOWN` (`quality_hold: true`) instead of downgrading to a lower-fit surplus pool.
+- Aligned `subagent_policy` across route top-level, `recommended`, and `candidates` entries on quality-priority routes so lower-fit offload targets are never suggested for elevated-importance tasks.
+
 ## 1.0.0
 
 - Rewrote Annona as a single pure-Rust multi-call binary. The name it is started under selects the role: `annona` (CLI), `annona-mcp` (stdio MCP server), `annona-daemon` (HTTP/Prometheus daemon).
