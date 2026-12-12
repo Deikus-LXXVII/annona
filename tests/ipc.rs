@@ -9,7 +9,7 @@ use annona::daemon::{bind_unix_socket, serve_unix};
 use annona::ipc::{encode_query_component, get_json};
 use annona::mcp::{handle_request, McpContext};
 use serde_json::{json, Value};
-use support::{fake_collector, start_server, test_config, TestServer};
+use support::{fake_collector, scenario_collector, start_server, test_config, TestServer};
 
 struct SocketServer {
     _server: TestServer,
@@ -29,9 +29,17 @@ impl Drop for SocketServer {
 }
 
 fn start_socket_server(directory: &std::path::Path, token: &str) -> SocketServer {
+    start_socket_server_with(directory, token, fake_collector())
+}
+
+fn start_socket_server_with(
+    directory: &std::path::Path,
+    token: &str,
+    collector: Arc<annona::collectors::CollectorFn>,
+) -> SocketServer {
     let config = test_config(directory);
     let path = config.socket_path();
-    let server = start_server(config, fake_collector(), token, None);
+    let server = start_server(config, collector, token, None);
     let listener = bind_unix_socket(&path).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let context = Arc::clone(&server.context);
@@ -178,4 +186,26 @@ fn probe_cooldown_without_snapshot_propagates_collector_error() {
 fn query_components_are_percent_encoded() {
     assert_eq!(encode_query_component("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
     assert_eq!(encode_query_component("antigravity-3p_1.0~x"), "antigravity-3p_1.0~x");
+}
+
+#[test]
+fn mcp_forwards_role_and_importance_over_the_daemon_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let failing: Arc<annona::collectors::CollectorFn> =
+        Arc::new(|_config, _store, _probe| Err(annona::error::Error::runtime("direct collector must not run")));
+    let _server = start_socket_server_with(
+        directory.path(),
+        "",
+        scenario_collector(["conserve", "conserve", "surge", "observe"]),
+    );
+    let context = McpContext::new(test_config(directory.path())).with_collector(failing);
+    let critical = call(&context, "annona_route", json!({"task_kind": "code", "role": "perf-issue", "importance": "critical"}));
+    assert_eq!(critical["role"], "perf-issue");
+    assert_eq!(critical["importance"], "critical");
+    assert_eq!(critical["recommended"]["pool_id"], "claude");
+    assert_eq!(critical["offload_suppressed"], true);
+    let routine = call(&context, "annona_route", json!({"task_kind": "code"}));
+    assert_eq!(routine["recommended"]["pool_id"], "antigravity-gemini");
+    let verbose = call(&context, "annona_route", json!({"role": "thermos", "verbose": true}));
+    assert_eq!(verbose["pstack_skill"], "thermos");
 }

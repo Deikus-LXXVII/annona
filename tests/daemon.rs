@@ -6,7 +6,7 @@ use annona::daemon::{parse_hosts, parse_query, PollOutcome};
 use annona::error::Error;
 use annona::store::Store;
 use serde_json::{json, Value};
-use support::{fake_collector, fake_overview, request, send_raw, start_server, test_config};
+use support::{fake_collector, fake_overview, request, scenario_collector, send_raw, start_server, test_config};
 
 const TOKEN: &str = "secret-tok";
 
@@ -285,4 +285,54 @@ fn query_and_host_parsing() {
     assert!(!query.iter().any(|(name, _)| name == "flag"));
     assert_eq!(parse_hosts(" 127.0.0.1, ::1 ,,"), vec!["127.0.0.1", "::1"]);
     assert_eq!(parse_hosts(""), vec!["127.0.0.1"]);
+}
+
+#[test]
+fn route_endpoint_accepts_role_and_importance() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server(
+        test_config(directory.path()),
+        scenario_collector(["conserve", "conserve", "surge", "observe"]),
+        TOKEN,
+        None,
+    );
+    let critical = request(
+        server.address,
+        "GET",
+        "/api/route?task_kind=code&role=Bug-Fix&importance=CRITICAL",
+        &authorized(),
+        None,
+    );
+    assert_eq!(critical.status, 200);
+    let body = critical.json();
+    assert_eq!(body["role"], "bug-fix");
+    assert_eq!(body["pstack_model"], "opus");
+    assert_eq!(body["importance"], "critical");
+    assert_eq!(body["recommended"]["pool_id"], "claude");
+    assert_eq!(body["offload_suppressed"], true);
+    let compact = request(server.address, "GET", "/api/route?role=feature&importance=high&compact=1", &authorized(), None).json();
+    assert_eq!(compact["recommended"]["pool_id"], "claude");
+    assert_eq!(compact["offload_suppressed"], true);
+    let routine = request(server.address, "GET", "/api/route?task_kind=code", &authorized(), None).json();
+    assert_eq!(routine["recommended"]["pool_id"], "antigravity-gemini");
+    assert_eq!(routine["offload_suppressed"], false);
+    let empty_values = request(server.address, "GET", "/api/route?task_kind=review&role=&importance=", &authorized(), None);
+    assert_eq!(empty_values.status, 200);
+    assert_eq!(empty_values.json()["role"], "review");
+    let unknown_kind = request(server.address, "GET", "/api/route?task_kind=banana", &authorized(), None);
+    assert_eq!(unknown_kind.status, 200);
+    assert_eq!(unknown_kind.json()["task_kind"], "general");
+}
+
+#[test]
+fn route_endpoint_rejects_unknown_role_and_importance() {
+    let (_directory, server) = secured_server();
+    let bad_role = request(server.address, "GET", "/api/route?role=wizard", &authorized(), None);
+    assert_eq!(bad_role.status, 400);
+    assert!(bad_role.body.contains("unsupported role: wizard"));
+    let bad_importance = request(server.address, "GET", "/api/route?importance=urgent", &authorized(), None);
+    assert_eq!(bad_importance.status, 400);
+    assert!(bad_importance.body.contains("unsupported importance: urgent"));
+    let both = request(server.address, "GET", "/api/route?role=feature&importance=low&task_kind=code", &authorized(), None);
+    assert_eq!(both.status, 400);
 }

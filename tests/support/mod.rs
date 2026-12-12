@@ -87,6 +87,84 @@ pub fn fake_overview(store: &Store, probe_claude: bool) -> Value {
     overview
 }
 
+pub fn scenario_pacing(state: &str) -> Value {
+    let now = now_ts();
+    let hour = 3600.0;
+    let input = match state {
+        "conserve" => PacingInput {
+            used_pct: Some(89.0),
+            resets_at: Some(now + 20.0 * hour),
+            five_hour_used_pct: Some(20.0),
+            ..PacingInput::default()
+        },
+        "surge" => PacingInput {
+            used_pct: Some(37.0),
+            resets_at: Some(now + 10.0 * hour),
+            five_hour_used_pct: Some(5.0),
+            ..PacingInput::default()
+        },
+        "burn" => PacingInput {
+            used_pct: Some(35.0),
+            resets_at: Some(now + 84.0 * hour),
+            five_hour_used_pct: Some(15.0),
+            ..PacingInput::default()
+        },
+        "standard" => PacingInput {
+            used_pct: Some(43.0),
+            resets_at: Some(now + 84.0 * hour),
+            five_hour_used_pct: Some(10.0),
+            ..PacingInput::default()
+        },
+        "cooldown" => PacingInput {
+            used_pct: Some(40.0),
+            resets_at: Some(now + 12.0 * hour),
+            five_hour_used_pct: Some(95.0),
+            five_hour_resets_at: Some(now + 0.4 * hour),
+            ..PacingInput::default()
+        },
+        _ => PacingInput::default(),
+    };
+    evaluate_pool_pacing(&PacingInput {
+        now_ts: Some(now),
+        ..input
+    })
+}
+
+pub fn scenario_collector(states: [&'static str; 4]) -> Arc<CollectorFn> {
+    let pool_ids = [
+        ("claude", "Claude Code", "claude", "claude-opus-5-5"),
+        ("antigravity-3p", "Antigravity · Claude/GPT", "antigravity", "claude-opus-5-5"),
+        ("antigravity-gemini", "Antigravity · Gemini", "antigravity", "gemini-4-neon"),
+        ("cursor-grok", "Grok Build / Cursor", "cursor", "grok-4.7"),
+    ];
+    Arc::new(move |_config, store, _probe| {
+        let mut pools: Vec<Value> = pool_ids
+            .iter()
+            .zip(states)
+            .map(|((pool_id, label, provider, model), state)| {
+                json!({
+                    "pool_id": pool_id,
+                    "label": label,
+                    "provider": provider,
+                    "models": [model],
+                    "ok": true,
+                    "pacing": scenario_pacing(state),
+                })
+            })
+            .collect();
+        annona::pacing::apply_cross_provider_offload(&mut pools);
+        let overview = json!({
+            "version": annona::VERSION,
+            "ts": now_ts(),
+            "target_remaining_pct": 10.0,
+            "summary": {"total_pools": 4, "tracked_pct_pools": 3, "surge_pools": [], "cooldown_pools": []},
+            "pools": pools,
+        });
+        store.record_snapshot(&overview).unwrap();
+        Ok(overview)
+    })
+}
+
 pub fn fake_collector() -> Arc<CollectorFn> {
     Arc::new(|_config, store, probe_claude| Ok(fake_overview(store, probe_claude)))
 }

@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::mcp::{compact_overview, compact_route};
 use crate::metrics::render_prometheus_metrics;
-use crate::pacing::recommend_routing_with_split;
+use crate::pacing::{recommend_route_with_split, RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES};
 use crate::store::Store;
 use crate::util::{
     display_or, finite, now_ts, parse_iso_timestamp, round_to, scrub_text, truncate_chars,
@@ -529,11 +529,30 @@ fn handle_get<R>(context: &ServerContext, request: &Request<R>) -> Reply<Respons
         "/api/route" => {
             let task_kind = request.query_value("task_kind").unwrap_or("general").trim().to_lowercase();
             let urgency = request.query_value("urgency").unwrap_or("normal").trim().to_lowercase();
+            let role = request.query_value("role").map(|value| value.trim().to_lowercase());
+            let importance = request.query_value("importance").map(|value| value.trim().to_lowercase());
+            if let Some(role) = role.as_deref().filter(|role| !role.is_empty() && !PSTACK_ROLES.contains(role)) {
+                return Ok(error_response(400, &format!("unsupported role: {role}")));
+            }
+            if let Some(importance) = importance
+                .as_deref()
+                .filter(|importance| !importance.is_empty() && !IMPORTANCE_LEVELS.contains(importance))
+            {
+                return Ok(error_response(400, &format!("unsupported importance: {importance}")));
+            }
             let compact = query_flag(request, "compact");
             let overview = latest_or_poll(context)?;
             let no_pools = Vec::new();
             let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
-            let route = recommend_routing_with_split(pools, &task_kind, &urgency);
+            let route = recommend_route_with_split(
+                pools,
+                &RouteRequest {
+                    task_kind: &task_kind,
+                    role: role.as_deref().filter(|role| !role.is_empty()),
+                    urgency: &urgency,
+                    importance: importance.as_deref().filter(|importance| !importance.is_empty()),
+                },
+            );
             let payload = if compact { compact_route(&route) } else { route };
             Ok(json_response(200, &payload))
         }

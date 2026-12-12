@@ -33,14 +33,200 @@ pub fn operating_mode_priority(operating_mode: &str) -> i64 {
     }
 }
 
-pub fn task_pool_preferences(task_kind: &str) -> Option<&'static [&'static str]> {
+pub const PSTACK_ROLES: [&str; 15] = ["feature", "refactoring", "bug-fix", "perf-issue", "hillclimb", "judgment", "strongest-judgment", "thermos", "no-comments", "swarm", "arena", "interrogate", "review", "research", "general"];
+pub const IMPORTANCE_LEVELS: [&str; 3] = ["normal", "high", "critical"];
+
+pub struct RoleProfile {
+    pub role: &'static str,
+    pub task_kind: &'static str,
+    pub pstack_tier: &'static str,
+    pub pstack_model: &'static str,
+    pub recommended_models: &'static [&'static str],
+    pub best_fit_pools: &'static [&'static str],
+    pub all_pools: &'static [&'static str],
+    pub default_importance: &'static str,
+    pub pstack_skill: &'static str,
+}
+
+pub const ROLE_PROFILES: [RoleProfile; 15] = [
+    RoleProfile {
+        role: "feature",
+        task_kind: "code",
+        pstack_tier: "worker",
+        pstack_model: "sonnet",
+        recommended_models: &["claude-sonnet-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        default_importance: "normal",
+        pstack_skill: "poteto-mode",
+    },
+    RoleProfile {
+        role: "refactoring",
+        task_kind: "code",
+        pstack_tier: "worker",
+        pstack_model: "sonnet",
+        recommended_models: &["claude-sonnet-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        default_importance: "normal",
+        pstack_skill: "poteto-mode",
+    },
+    RoleProfile {
+        role: "bug-fix",
+        task_kind: "code",
+        pstack_tier: "default",
+        pstack_model: "opus",
+        recommended_models: &["claude-opus-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini"],
+        default_importance: "high",
+        pstack_skill: "poteto-mode",
+    },
+    RoleProfile {
+        role: "perf-issue",
+        task_kind: "code",
+        pstack_tier: "default",
+        pstack_model: "opus",
+        recommended_models: &["claude-opus-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini"],
+        default_importance: "high",
+        pstack_skill: "poteto-mode",
+    },
+    RoleProfile {
+        role: "hillclimb",
+        task_kind: "code",
+        pstack_tier: "default",
+        pstack_model: "opus",
+        recommended_models: &["claude-opus-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini"],
+        default_importance: "high",
+        pstack_skill: "poteto-mode",
+    },
+    RoleProfile {
+        role: "judgment",
+        task_kind: "architecture",
+        pstack_tier: "default",
+        pstack_model: "opus",
+        recommended_models: &["claude-opus-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini"],
+        default_importance: "high",
+        pstack_skill: "poteto-mode",
+    },
+    RoleProfile {
+        role: "strongest-judgment",
+        task_kind: "architecture",
+        pstack_tier: "strongest",
+        pstack_model: "fable",
+        recommended_models: &["claude-fable-5-2", "claude-opus-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini"],
+        default_importance: "critical",
+        pstack_skill: "poteto-mode",
+    },
+    RoleProfile {
+        role: "thermos",
+        task_kind: "review",
+        pstack_tier: "default",
+        pstack_model: "opus",
+        recommended_models: &["claude-opus-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "cursor-grok", "antigravity-gemini"],
+        default_importance: "high",
+        pstack_skill: "thermos",
+    },
+    RoleProfile {
+        role: "no-comments",
+        task_kind: "code",
+        pstack_tier: "worker",
+        pstack_model: "sonnet",
+        recommended_models: &["claude-sonnet-5-5"],
+        best_fit_pools: &["claude", "antigravity-3p"],
+        all_pools: &["claude", "antigravity-3p", "cursor-grok", "antigravity-gemini"],
+        default_importance: "normal",
+        pstack_skill: "no-comments",
+    },
+    RoleProfile {
+        role: "swarm",
+        task_kind: "general",
+        pstack_tier: "worker",
+        pstack_model: "sonnet",
+        recommended_models: &["claude-sonnet-5-5", "gemini-4-neon"],
+        best_fit_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        default_importance: "normal",
+        pstack_skill: "swarm",
+    },
+    RoleProfile {
+        role: "arena",
+        task_kind: "general",
+        pstack_tier: "panel",
+        pstack_model: "panel",
+        recommended_models: &["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "gemini-4-neon", "grok-4.7"],
+        best_fit_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        default_importance: "high",
+        pstack_skill: "arena",
+    },
+    RoleProfile {
+        role: "interrogate",
+        task_kind: "review",
+        pstack_tier: "panel",
+        pstack_model: "panel",
+        recommended_models: &["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "gemini-4-neon", "grok-4.7"],
+        best_fit_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        all_pools: &["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"],
+        default_importance: "high",
+        pstack_skill: "interrogate",
+    },
+    RoleProfile {
+        role: "review",
+        task_kind: "review",
+        pstack_tier: "cross-provider",
+        pstack_model: "grok",
+        recommended_models: &["grok-4.7", "gemini-4-neon", "claude-sonnet-5-5"],
+        best_fit_pools: &["cursor-grok", "antigravity-gemini", "claude", "antigravity-3p"],
+        all_pools: &["cursor-grok", "antigravity-gemini", "claude", "antigravity-3p"],
+        default_importance: "normal",
+        pstack_skill: "change-review",
+    },
+    RoleProfile {
+        role: "research",
+        task_kind: "research",
+        pstack_tier: "cross-provider",
+        pstack_model: "grok",
+        recommended_models: &["grok-4.7", "gemini-4-neon", "claude-sonnet-5-5"],
+        best_fit_pools: &["cursor-grok", "antigravity-gemini"],
+        all_pools: &["cursor-grok", "antigravity-gemini", "claude", "antigravity-3p"],
+        default_importance: "normal",
+        pstack_skill: "web-research",
+    },
+    RoleProfile {
+        role: "general",
+        task_kind: "general",
+        pstack_tier: "balanced",
+        pstack_model: "sonnet",
+        recommended_models: &["claude-sonnet-5-5", "gemini-4-neon"],
+        best_fit_pools: &["claude", "antigravity-gemini", "antigravity-3p", "cursor-grok"],
+        all_pools: &["claude", "antigravity-gemini", "antigravity-3p", "cursor-grok"],
+        default_importance: "normal",
+        pstack_skill: "poteto-mode",
+    },
+];
+
+pub fn role_profile(role: &str) -> Option<&'static RoleProfile> {
+    ROLE_PROFILES.iter().find(|profile| profile.role == role)
+}
+
+pub fn default_role_for_task_kind(task_kind: &str) -> &'static str {
     match task_kind {
-        "code" => Some(&["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"]),
-        "architecture" => Some(&["claude", "antigravity-3p", "antigravity-gemini"]),
-        "review" => Some(&["cursor-grok", "antigravity-gemini", "claude", "antigravity-3p"]),
-        "research" => Some(&["cursor-grok", "antigravity-gemini", "claude"]),
-        "general" => Some(&["claude", "antigravity-gemini", "antigravity-3p", "cursor-grok"]),
-        _ => None,
+        "code" => "feature",
+        "architecture" => "strongest-judgment",
+        "review" => "review",
+        "research" => "research",
+        _ => "general",
     }
 }
 
@@ -121,7 +307,7 @@ pub fn build_subagent_policy(
         ),
         "COOLDOWN" | "OBSERVE_ONLY" => {
             let guidance = if mode == "COOLDOWN" {
-                "ECONOMY mode (COOLDOWN): quota window is saturated. Pause dispatch on this pool and offload to another provider pool with BURN or STANDARD headroom."
+                "ECONOMY mode (COOLDOWN): quota window is saturated. Pause dispatch on this pool and offload to another provider pool with BURN or STANDARD headroom. Offload only routine (importance=normal) work; keep high/critical tasks (critical code, bug-fix, architecture) on the best-fit model/pool even if another pool has surplus."
             } else {
                 "ECONOMY mode (OBSERVE_ONLY): no percentage quota sample yet. Do not dispatch automated subagent bursts until metered or calibrated via annona_anchor; offload to a metered pool."
             };
@@ -148,7 +334,7 @@ pub fn build_subagent_policy(
                 true,
                 true,
                 format!(
-                    "ECONOMY mode: quota headroom is tight or unverified. Cap active subagents at {}, consolidate larger units of work into fewer subagents to save context overhead, and offload tasks to another provider pool that has BURN or STANDARD headroom.",
+                    "ECONOMY mode: quota headroom is tight or unverified. Cap active subagents at {}, consolidate larger units of work into fewer subagents to save context overhead, and offload tasks to another provider pool that has BURN or STANDARD headroom. Offload only routine (importance=normal) work; keep high/critical tasks (critical code, bug-fix, architecture) on the best-fit model/pool even if another pool has surplus.",
                     display_int_option(max_subagents)
                 ),
             ),
@@ -619,12 +805,26 @@ pub fn apply_cross_provider_offload(pools: &mut [Value]) {
 }
 
 struct Candidate {
+    pool_id: String,
     can_dispatch: bool,
+    best_fit: bool,
+    pool_order: usize,
     score: f64,
+    wait_seconds: i64,
+    mode: String,
+    operating_mode: String,
     entry: Value,
 }
 
-fn build_candidate(pool: &Value, pool_id: &str, rank_index: usize, preference_len: usize, urgency: &str) -> Option<Candidate> {
+fn build_candidate(
+    pool: &Value,
+    pool_id: &str,
+    rank_index: usize,
+    preference_len: usize,
+    urgency: &str,
+    best_fit: bool,
+    include_blocked: bool,
+) -> Option<Candidate> {
     let pacing = pool.get("pacing").unwrap_or(&Value::Null);
     let mode = pacing
         .get("mode")
@@ -643,7 +843,7 @@ fn build_candidate(pool: &Value, pool_id: &str, rank_index: usize, preference_le
     };
     let can_dispatch = truthy_optional(pacing.get("can_dispatch"));
     let gap = finite_float(pacing.get("gap_pct"));
-    if matches!(mode, "COOLDOWN" | "OBSERVE_ONLY") && urgency != "high" {
+    if matches!(mode, "COOLDOWN" | "OBSERVE_ONLY") && !include_blocked {
         return None;
     }
     let mut score = mode_priority(mode) as f64 * 100.0 + gap.unwrap_or(0.0) - rank_index as f64 * 8.0;
@@ -676,9 +876,16 @@ fn build_candidate(pool: &Value, pool_id: &str, rank_index: usize, preference_le
         Value::from("")
     };
     let score = round_to(score, 2);
+    let wait_seconds = pacing.get("wait_seconds").and_then(Value::as_i64).unwrap_or(0);
     Some(Candidate {
+        pool_id: pool_id.to_string(),
         can_dispatch,
+        best_fit,
+        pool_order: rank_index,
         score,
+        wait_seconds,
+        mode: mode.to_string(),
+        operating_mode: operating_mode.to_string(),
         entry: json!({
             "pool_id": pool_id,
             "label": label,
@@ -687,12 +894,13 @@ fn build_candidate(pool: &Value, pool_id: &str, rank_index: usize, preference_le
             "mode": mode,
             "operating_mode": operating_mode,
             "can_dispatch": can_dispatch,
+            "model_fit": if best_fit { "best_fit" } else { "fallback" },
             "remaining_pct": pacing.get("remaining_pct").cloned().unwrap_or(Value::Null),
             "gap_pct": optional_number(gap),
             "min_subagents": pacing.get("min_subagents").cloned().unwrap_or(Value::Null),
             "max_subagents": pacing.get("max_subagents").cloned().unwrap_or(Value::Null),
             "recommended_concurrency": pacing.get("recommended_concurrency").cloned().unwrap_or(Value::Null),
-            "wait_seconds": pacing.get("wait_seconds").cloned().unwrap_or(Value::from(0)),
+            "wait_seconds": wait_seconds,
             "subagent_policy": policy,
             "score": score,
             "reason": reason,
@@ -729,13 +937,191 @@ fn offload_details(
     (preferred_id, Value::from(reason))
 }
 
-pub fn recommend_routing(pools: &[Value], task_kind: &str, urgency: &str) -> Value {
-    let kind = if task_pool_preferences(task_kind).is_some() {
-        task_kind
-    } else {
-        "general"
+#[derive(Debug, Clone, Copy)]
+pub struct RouteRequest<'a> {
+    pub task_kind: &'a str,
+    pub role: Option<&'a str>,
+    pub urgency: &'a str,
+    pub importance: Option<&'a str>,
+}
+
+fn resolve_profile(request: &RouteRequest) -> &'static RoleProfile {
+    request
+        .role
+        .map(str::trim)
+        .and_then(role_profile)
+        .unwrap_or_else(|| {
+            role_profile(default_role_for_task_kind(request.task_kind.trim()))
+                .unwrap_or(&ROLE_PROFILES[ROLE_PROFILES.len() - 1])
+        })
+}
+
+fn effective_importance(profile: &RoleProfile, request: &RouteRequest) -> &'static str {
+    let explicit = request
+        .importance
+        .map(str::trim)
+        .and_then(|given| IMPORTANCE_LEVELS.iter().copied().find(|level| *level == given));
+    match explicit {
+        Some(level) => level,
+        None if profile.default_importance == "normal" && request.urgency == "high" => "high",
+        None => profile.default_importance,
+    }
+}
+
+fn dispatchable_surplus(candidates: &[Candidate]) -> Option<&Candidate> {
+    candidates
+        .iter()
+        .filter(|candidate| {
+            !candidate.best_fit
+                && candidate.can_dispatch
+                && matches!(candidate.operating_mode.as_str(), "BURN" | "STANDARD")
+        })
+        .max_by(|left, right| left.score.total_cmp(&right.score))
+}
+
+fn order_by_score(candidates: &mut [Candidate]) {
+    candidates.sort_by(|left, right| {
+        right
+            .can_dispatch
+            .cmp(&left.can_dispatch)
+            .then(right.score.total_cmp(&left.score))
+    });
+}
+
+struct QualityOutcome {
+    hold: bool,
+    fell_back: bool,
+}
+
+fn apply_quality_order(candidates: &mut Vec<Candidate>) -> QualityOutcome {
+    let any_best_dispatchable = candidates.iter().any(|candidate| candidate.best_fit && candidate.can_dispatch);
+    if any_best_dispatchable {
+        candidates.sort_by(|left, right| {
+            let tier = |candidate: &Candidate| match (candidate.best_fit, candidate.can_dispatch) {
+                (true, true) => 0,
+                (_, true) => 1,
+                _ => 2,
+            };
+            tier(left)
+                .cmp(&tier(right))
+                .then(right.score.total_cmp(&left.score))
+        });
+        return QualityOutcome { hold: false, fell_back: false };
+    }
+    let held_index = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.best_fit && candidate.mode == "COOLDOWN")
+        .min_by(|(_, left), (_, right)| {
+            left.wait_seconds
+                .cmp(&right.wait_seconds)
+                .then(left.pool_order.cmp(&right.pool_order))
+        })
+        .map(|(index, _)| index);
+    match held_index {
+        Some(index) => {
+            let held = candidates.remove(index);
+            order_by_score(candidates);
+            candidates.insert(0, held);
+            QualityOutcome { hold: true, fell_back: false }
+        }
+        None => {
+            order_by_score(candidates);
+            let fell_back = candidates.first().is_some_and(|candidate| candidate.can_dispatch);
+            QualityOutcome { hold: false, fell_back }
+        }
+    }
+}
+
+fn align_policy_with_quality(mut policy: Value, best_fit_pools: &[&str]) -> Value {
+    if let Some(object) = policy.as_object_mut() {
+        let filtered: Vec<Value> = object
+            .get("offload_targets")
+            .and_then(Value::as_array)
+            .map(|targets| {
+                targets
+                    .iter()
+                    .filter(|target| {
+                        target
+                            .get("pool_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|pool_id| best_fit_pools.contains(&pool_id))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_target = filtered
+            .first()
+            .and_then(|target| target.get("pool_id"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let has_target = !next_target.is_null();
+        object.insert("offload_targets".to_string(), Value::Array(filtered));
+        object.insert("offload_to_pool".to_string(), next_target);
+        if !has_target {
+            object.insert("offload_recommended".to_string(), Value::Bool(false));
+        }
+    }
+    policy
+}
+
+fn routing_guidance(
+    importance: &str,
+    profile: &RoleProfile,
+    quality_priority: bool,
+    outcome: &QualityOutcome,
+    primary: Option<&Candidate>,
+    surplus: Option<&Candidate>,
+) -> String {
+    let reminder = "High and critical tasks stay on the best-fit model even when limits are tight; offload only routine (importance=normal) work.";
+    if !quality_priority {
+        return format!(
+            "importance=normal: routine '{}' work may offload to any pool with BURN or STANDARD headroom. Set importance=high or critical to keep it on the best-fit pools ({}).",
+            profile.role,
+            profile.best_fit_pools.join(", ")
+        );
+    }
+    let Some(primary) = primary else {
+        return format!("importance={importance}: no pool is available for role '{}'. {reminder}", profile.role);
     };
-    let preferred_order = task_pool_preferences(kind).unwrap_or(&[]);
+    if outcome.hold {
+        let skipped = surplus.map_or_else(
+            || "no lower-fit pool is dispatchable".to_string(),
+            |pool| format!("lower-fit pool '{}' stays a fallback only", pool.pool_id),
+        );
+        return format!(
+            "Quality hold: best-fit pool '{}' (pstack model '{}') is in COOLDOWN with {}s until recovery; {skipped}. Wait for it instead of downgrading. {reminder}",
+            primary.pool_id, profile.pstack_model, primary.wait_seconds
+        );
+    }
+    if outcome.fell_back {
+        return format!(
+            "importance={importance}: no best-fit pool ({}) is dispatchable or recovering; fell back to '{}'. {reminder}",
+            profile.best_fit_pools.join(", "),
+            primary.pool_id
+        );
+    }
+    if primary.operating_mode == "ECONOMY" {
+        if let Some(pool) = surplus {
+            return format!(
+                "Keep importance={importance} '{}' work on best-fit pool '{}' (pstack model '{}') in ECONOMY; surplus pool '{}' is not used. {reminder}",
+                profile.role, primary.pool_id, profile.pstack_model, pool.pool_id
+            );
+        }
+    }
+    format!(
+        "importance={importance}: routed within best-fit pools ({}) for pstack model '{}'. {reminder}",
+        profile.best_fit_pools.join(", "),
+        profile.pstack_model
+    )
+}
+
+pub fn recommend_route(pools: &[Value], request: &RouteRequest) -> Value {
+    let profile = resolve_profile(request);
+    let importance = effective_importance(profile, request);
+    let quality_priority = matches!(importance, "high" | "critical");
+    let urgency = request.urgency;
     let mut by_id: HashMap<&str, &Value> = HashMap::new();
     for pool in pools {
         if let Some(pool_id) = pool.get("pool_id").and_then(Value::as_str) {
@@ -743,52 +1129,120 @@ pub fn recommend_routing(pools: &[Value], task_kind: &str, urgency: &str) -> Val
         }
     }
 
+    let include_blocked = urgency == "high" || quality_priority;
     let mut candidates: Vec<Candidate> = Vec::new();
-    for (rank_index, pool_id) in preferred_order.iter().enumerate() {
+    for (rank_index, pool_id) in profile.all_pools.iter().enumerate() {
         let Some(pool) = by_id.get(pool_id) else {
             continue;
         };
-        if let Some(candidate) = build_candidate(pool, pool_id, rank_index, preferred_order.len(), urgency) {
+        let best_fit = profile.best_fit_pools.contains(pool_id);
+        if let Some(candidate) = build_candidate(
+            pool,
+            pool_id,
+            rank_index,
+            profile.all_pools.len(),
+            urgency,
+            best_fit,
+            include_blocked,
+        ) {
             candidates.push(candidate);
         }
     }
-    candidates.sort_by(|left, right| {
-        right
-            .can_dispatch
-            .cmp(&left.can_dispatch)
-            .then(right.score.total_cmp(&left.score))
-    });
-    let entries: Vec<Value> = candidates.into_iter().map(|candidate| candidate.entry).collect();
-    let primary = entries.first();
+    let outcome = if quality_priority {
+        apply_quality_order(&mut candidates)
+    } else {
+        order_by_score(&mut candidates);
+        QualityOutcome { hold: false, fell_back: false }
+    };
 
-    let preferred_pool = preferred_order
+    let primary = candidates.first();
+    let surplus = dispatchable_surplus(&candidates);
+    let suppressed = quality_priority
+        && primary.is_some_and(|candidate| {
+            candidate.best_fit
+                && (outcome.hold || candidate.operating_mode == "ECONOMY")
+                && (outcome.hold || surplus.is_some())
+        });
+    let suppressed_reason = match (suppressed, primary) {
+        (true, Some(primary)) => {
+            let skipped = surplus.map_or_else(
+                || "no surplus pool is dispatchable".to_string(),
+                |pool| format!("skipping surplus pool '{}'", pool.pool_id),
+            );
+            Value::from(format!(
+                "Best-fit pool '{}' (pstack model '{}') is in ECONOMY ({}); {skipped} because importance={} work stays on the best-fit model.",
+                primary.pool_id, profile.pstack_model, primary.mode, importance
+            ))
+        }
+        _ => Value::Null,
+    };
+    let guidance = routing_guidance(importance, profile, quality_priority, &outcome, primary, surplus);
+
+    let preferred_pool = profile
+        .all_pools
         .iter()
         .find_map(|pool_id| by_id.get(pool_id).copied());
     let (offloaded_from, offload_reason) = match primary {
-        Some(primary_entry) => offload_details(kind, primary_entry, preferred_pool),
+        Some(primary_candidate) => offload_details(profile.task_kind, &primary_candidate.entry, preferred_pool),
         None => (Value::Null, Value::Null),
     };
 
     let operating_mode = primary
-        .and_then(|entry| entry.get("operating_mode").cloned())
+        .map(|candidate| Value::from(candidate.operating_mode.as_str()))
         .unwrap_or_else(|| Value::from("ECONOMY"));
-    let subagent_policy = primary
-        .and_then(|entry| entry.get("subagent_policy").cloned())
+    let raw_policy = primary
+        .and_then(|candidate| candidate.entry.get("subagent_policy").cloned())
         .unwrap_or_else(|| build_subagent_policy("COOLDOWN", None, Some(0)).1);
+    let subagent_policy = if quality_priority {
+        align_policy_with_quality(raw_policy, profile.best_fit_pools)
+    } else {
+        raw_policy
+    };
+    let recommended = primary.map(|candidate| {
+        let mut entry = candidate.entry.clone();
+        if quality_priority {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("subagent_policy".to_string(), subagent_policy.clone());
+            }
+        }
+        entry
+    });
+    let entries: Vec<Value> = candidates.into_iter().map(|candidate| candidate.entry).collect();
 
     let mut route = Map::new();
-    route.insert("task_kind".to_string(), Value::from(kind));
+    route.insert("role".to_string(), Value::from(profile.role));
+    route.insert("task_kind".to_string(), Value::from(profile.task_kind));
     route.insert("urgency".to_string(), Value::from(urgency));
+    route.insert("importance".to_string(), Value::from(importance));
+    route.insert("quality_priority".to_string(), Value::from(quality_priority));
+    route.insert("pstack_tier".to_string(), Value::from(profile.pstack_tier));
+    route.insert("pstack_model".to_string(), Value::from(profile.pstack_model));
+    route.insert("pstack_skill".to_string(), Value::from(profile.pstack_skill));
+    route.insert("recommended_models".to_string(), json!(profile.recommended_models));
+    route.insert("best_fit_pools".to_string(), json!(profile.best_fit_pools));
     route.insert("operating_mode".to_string(), operating_mode);
     route.insert("subagent_policy".to_string(), subagent_policy);
     route.insert("offloaded_from".to_string(), offloaded_from);
     route.insert("offload_reason".to_string(), offload_reason);
-    route.insert(
-        "recommended".to_string(),
-        primary.cloned().unwrap_or(Value::Null),
-    );
+    route.insert("quality_hold".to_string(), Value::from(outcome.hold));
+    route.insert("offload_suppressed".to_string(), Value::from(suppressed));
+    route.insert("offload_suppressed_reason".to_string(), suppressed_reason);
+    route.insert("routing_guidance".to_string(), Value::from(guidance));
+    route.insert("recommended".to_string(), recommended.unwrap_or(Value::Null));
     route.insert("candidates".to_string(), Value::Array(entries));
     Value::Object(route)
+}
+
+pub fn recommend_routing(pools: &[Value], task_kind: &str, urgency: &str) -> Value {
+    recommend_route(
+        pools,
+        &RouteRequest {
+            task_kind,
+            role: None,
+            urgency,
+            importance: None,
+        },
+    )
 }
 
 pub fn compute_swarm_split(pools: &[Value]) -> Value {
@@ -830,10 +1284,22 @@ pub fn compute_swarm_split(pools: &[Value]) -> Value {
     Value::Object(split)
 }
 
-pub fn recommend_routing_with_split(pools: &[Value], task_kind: &str, urgency: &str) -> Value {
-    let mut route = recommend_routing(pools, task_kind, urgency);
+pub fn recommend_route_with_split(pools: &[Value], request: &RouteRequest) -> Value {
+    let mut route = recommend_route(pools, request);
     if let Some(object) = route.as_object_mut() {
         object.insert("swarm_split".to_string(), compute_swarm_split(pools));
     }
     route
+}
+
+pub fn recommend_routing_with_split(pools: &[Value], task_kind: &str, urgency: &str) -> Value {
+    recommend_route_with_split(
+        pools,
+        &RouteRequest {
+            task_kind,
+            role: None,
+            urgency,
+            importance: None,
+        },
+    )
 }

@@ -1,6 +1,7 @@
 use annona::pacing::{
     apply_cross_provider_offload, build_subagent_policy, compute_swarm_split, evaluate_pool_pacing, format_countdown,
-    recommend_routing, PacingInput, FALLBACK_FIVE_HOUR_WAIT_SECONDS,
+    default_role_for_task_kind, recommend_route, recommend_route_with_split, recommend_routing, role_profile,
+    PacingInput, RouteRequest, FALLBACK_FIVE_HOUR_WAIT_SECONDS, IMPORTANCE_LEVELS, PSTACK_ROLES, ROLE_PROFILES,
 };
 use serde_json::{json, Value};
 
@@ -448,4 +449,397 @@ fn swarm_split_clamps_extreme_out_of_range_inputs() {
     let object = split.as_object().unwrap();
     assert_eq!(float(&object["a"]), 50.0);
     assert_eq!(float(&object["b"]), 50.0);
+}
+
+fn conserve() -> Value {
+    pacing(89.0, 20.0, Some(20.0))
+}
+
+fn surge() -> Value {
+    pacing(37.0, 10.0, Some(5.0))
+}
+
+fn burn() -> Value {
+    pacing(35.0, 84.0, Some(15.0))
+}
+
+fn standard() -> Value {
+    pacing(43.0, 84.0, Some(10.0))
+}
+
+fn observe_only() -> Value {
+    evaluate_pool_pacing(&PacingInput {
+        now_ts: Some(NOW),
+        ..PacingInput::default()
+    })
+}
+
+fn cooldown(wait_seconds: f64) -> Value {
+    evaluate_pool_pacing(&PacingInput {
+        used_pct: Some(40.0),
+        resets_at: Some(NOW + 12.0 * HOUR),
+        five_hour_used_pct: Some(95.0),
+        five_hour_resets_at: Some(NOW + wait_seconds),
+        now_ts: Some(NOW),
+        ..PacingInput::default()
+    })
+}
+
+fn four_pools(claude: &Value, third_party: &Value, gemini: &Value, grok: &Value) -> Vec<Value> {
+    let mut pools = vec![
+        pool("claude", "Claude Code", "claude", "claude-sonnet-5-5", claude),
+        pool("antigravity-3p", "Antigravity · Claude/GPT", "antigravity", "claude-opus-5-5", third_party),
+        pool("antigravity-gemini", "Antigravity · Gemini", "antigravity", "gemini-4-neon", gemini),
+        pool("cursor-grok", "Grok Build / Cursor", "cursor", "grok-4.7", grok),
+    ];
+    apply_cross_provider_offload(&mut pools);
+    pools
+}
+
+fn request<'a>(task_kind: &'a str, role: Option<&'a str>, importance: Option<&'a str>) -> RouteRequest<'a> {
+    RouteRequest {
+        task_kind,
+        role,
+        urgency: "normal",
+        importance,
+    }
+}
+
+fn candidate_ids(route: &Value) -> Vec<&str> {
+    route["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["pool_id"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn every_pstack_role_resolves_its_profile() {
+    let expected = [
+        ("feature", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p"]),
+        ("refactoring", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p"]),
+        ("bug-fix", "code", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
+        ("perf-issue", "code", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
+        ("hillclimb", "code", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
+        ("judgment", "architecture", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
+        ("strongest-judgment", "architecture", "strongest", "fable", "critical", vec!["claude", "antigravity-3p"]),
+        ("thermos", "review", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
+        ("no-comments", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p"]),
+        ("swarm", "general", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"]),
+        ("arena", "general", "panel", "panel", "high", vec!["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"]),
+        ("interrogate", "review", "panel", "panel", "high", vec!["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"]),
+        ("review", "review", "cross-provider", "grok", "normal", vec!["cursor-grok", "antigravity-gemini", "claude", "antigravity-3p"]),
+        ("research", "research", "cross-provider", "grok", "normal", vec!["cursor-grok", "antigravity-gemini"]),
+        ("general", "general", "balanced", "sonnet", "normal", vec!["claude", "antigravity-gemini", "antigravity-3p", "cursor-grok"]),
+    ];
+    assert_eq!(PSTACK_ROLES.len(), expected.len());
+    assert_eq!(ROLE_PROFILES.len(), expected.len());
+    assert_eq!(IMPORTANCE_LEVELS, ["normal", "high", "critical"]);
+    let pools = four_pools(&standard(), &standard(), &standard(), &standard());
+    for (role, task_kind, tier, model, importance, best_fit) in expected {
+        assert!(PSTACK_ROLES.contains(&role), "{role}");
+        let profile = role_profile(role).unwrap_or_else(|| panic!("profile for {role}"));
+        assert_eq!(profile.task_kind, task_kind, "{role}");
+        assert_eq!(profile.pstack_tier, tier, "{role}");
+        assert_eq!(profile.pstack_model, model, "{role}");
+        assert_eq!(profile.default_importance, importance, "{role}");
+        assert_eq!(profile.best_fit_pools, best_fit.as_slice(), "{role}");
+        assert!(profile.best_fit_pools.iter().all(|pool_id| profile.all_pools.contains(pool_id)), "{role}");
+        let route = recommend_route(&pools, &request("general", Some(role), None));
+        assert_eq!(route["role"], role);
+        assert_eq!(route["task_kind"], task_kind, "{role}");
+        assert_eq!(route["pstack_tier"], tier, "{role}");
+        assert_eq!(route["pstack_model"], model, "{role}");
+        assert_eq!(route["importance"], importance, "{role}");
+        assert_eq!(route["quality_priority"], importance != "normal", "{role}");
+        assert_eq!(route["best_fit_pools"], json!(best_fit), "{role}");
+        assert_eq!(route["recommended"]["model_fit"], "best_fit", "{role}");
+    }
+}
+
+#[test]
+fn role_recommended_models_and_skills_follow_pstack_release() {
+    let swarm = role_profile("swarm").unwrap();
+    assert_eq!(swarm.recommended_models, ["claude-sonnet-5-5", "gemini-4-neon"]);
+    assert_eq!(swarm.pstack_skill, "swarm");
+    assert_eq!(role_profile("strongest-judgment").unwrap().recommended_models, ["claude-fable-5-2", "claude-opus-5-5"]);
+    assert_eq!(role_profile("thermos").unwrap().pstack_skill, "thermos");
+    assert_eq!(role_profile("no-comments").unwrap().pstack_skill, "no-comments");
+    assert_eq!(role_profile("review").unwrap().pstack_skill, "change-review");
+    assert_eq!(role_profile("research").unwrap().pstack_skill, "web-research");
+    assert_eq!(role_profile("arena").unwrap().recommended_models.len(), 5);
+    assert!(role_profile("banana").is_none());
+}
+
+#[test]
+fn omitted_role_maps_task_kind_to_default_role() {
+    assert_eq!(default_role_for_task_kind("code"), "feature");
+    assert_eq!(default_role_for_task_kind("architecture"), "strongest-judgment");
+    assert_eq!(default_role_for_task_kind("review"), "review");
+    assert_eq!(default_role_for_task_kind("research"), "research");
+    assert_eq!(default_role_for_task_kind("general"), "general");
+    assert_eq!(default_role_for_task_kind("banana"), "general");
+    let pools = four_pools(&standard(), &standard(), &standard(), &standard());
+    let route = recommend_route(&pools, &request("architecture", None, None));
+    assert_eq!(route["role"], "strongest-judgment");
+    assert_eq!(route["importance"], "critical");
+    let code = recommend_route(&pools, &request("code", None, None));
+    assert_eq!(code["role"], "feature");
+    assert_eq!(code["importance"], "normal");
+    assert_eq!(code["quality_priority"], false);
+}
+
+#[test]
+fn role_overrides_task_kind() {
+    let pools = four_pools(&standard(), &standard(), &standard(), &standard());
+    let route = recommend_route(&pools, &request("research", Some("bug-fix"), None));
+    assert_eq!(route["task_kind"], "code");
+    assert_eq!(route["role"], "bug-fix");
+}
+
+#[test]
+fn importance_resolution_prefers_explicit_then_role_default_then_urgency() {
+    let pools = four_pools(&standard(), &standard(), &standard(), &standard());
+    let explicit_normal = recommend_route(&pools, &request("code", Some("bug-fix"), Some("normal")));
+    assert_eq!(explicit_normal["importance"], "normal");
+    assert_eq!(explicit_normal["quality_priority"], false);
+    let explicit_critical = recommend_route(&pools, &request("code", Some("feature"), Some("critical")));
+    assert_eq!(explicit_critical["importance"], "critical");
+    let urgent = recommend_route(
+        &pools,
+        &RouteRequest { task_kind: "code", role: Some("feature"), urgency: "high", importance: None },
+    );
+    assert_eq!(urgent["importance"], "high");
+    assert_eq!(urgent["quality_priority"], true);
+    let urgent_critical_default = recommend_route(
+        &pools,
+        &RouteRequest { task_kind: "architecture", role: None, urgency: "high", importance: None },
+    );
+    assert_eq!(urgent_critical_default["importance"], "critical");
+    let invalid = recommend_route(&pools, &request("code", Some("feature"), Some("urgent!")));
+    assert_eq!(invalid["importance"], "normal");
+}
+
+#[test]
+fn critical_work_stays_on_claude_in_conserve_even_when_gemini_surges() {
+    let pools = four_pools(&conserve(), &conserve(), &surge(), &observe_only());
+    let cases = [
+        ("code", None, Some("critical")),
+        ("code", None, Some("high")),
+        ("code", Some("bug-fix"), None),
+        ("code", Some("perf-issue"), None),
+        ("code", Some("hillclimb"), None),
+        ("architecture", None, None),
+        ("architecture", Some("judgment"), None),
+        ("architecture", Some("strongest-judgment"), None),
+    ];
+    for (task_kind, role, importance) in cases {
+        let route = recommend_route(&pools, &request(task_kind, role, importance));
+        let label = format!("{task_kind} {role:?} {importance:?}");
+        assert_eq!(route["recommended"]["pool_id"], "claude", "{label}");
+        assert_eq!(route["recommended"]["model_fit"], "best_fit", "{label}");
+        assert_eq!(route["recommended"]["can_dispatch"], true, "{label}");
+        assert_eq!(route["quality_priority"], true, "{label}");
+        assert_eq!(route["operating_mode"], "ECONOMY", "{label}");
+        assert_eq!(route["offload_suppressed"], true, "{label}");
+        assert_eq!(route["quality_hold"], false, "{label}");
+        assert!(route["offloaded_from"].is_null(), "{label}");
+        let reason = route["offload_suppressed_reason"].as_str().unwrap();
+        assert!(reason.contains("'claude'") && reason.contains("antigravity-gemini"), "{label}: {reason}");
+        assert!(reason.contains(route["pstack_model"].as_str().unwrap()), "{label}: {reason}");
+        let guidance = route["routing_guidance"].as_str().unwrap();
+        assert!(guidance.contains("best-fit") && guidance.contains("limits are tight"), "{label}: {guidance}");
+        let gemini = route["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["pool_id"] == "antigravity-gemini")
+            .unwrap();
+        assert_eq!(gemini["model_fit"], "fallback", "{label}");
+    }
+}
+
+#[test]
+fn critical_work_ignores_gemini_burn_and_standard_surplus() {
+    for surplus in [burn(), standard()] {
+        let pools = four_pools(&conserve(), &conserve(), &surplus, &surplus);
+        let route = recommend_route(&pools, &request("code", None, Some("critical")));
+        assert_eq!(route["recommended"]["pool_id"], "claude");
+        assert_eq!(route["offload_suppressed"], true);
+    }
+}
+
+#[test]
+fn same_family_relief_moves_critical_code_to_third_party_pool() {
+    for relief in [burn(), surge(), standard()] {
+        let pools = four_pools(&conserve(), &relief, &surge(), &observe_only());
+        let route = recommend_route(&pools, &request("code", None, Some("critical")));
+        assert_eq!(route["recommended"]["pool_id"], "antigravity-3p");
+        assert_eq!(route["recommended"]["model_fit"], "best_fit");
+        assert_eq!(route["offload_suppressed"], false);
+        assert!(route["offload_suppressed_reason"].is_null());
+        assert_eq!(route["quality_hold"], false);
+        assert_eq!(route["quality_priority"], true);
+        assert_eq!(route["offloaded_from"], "claude");
+        assert_ne!(route["recommended"]["pool_id"], "antigravity-gemini");
+    }
+}
+
+#[test]
+fn both_claude_pools_in_cooldown_hold_instead_of_downgrading() {
+    let pools = four_pools(&cooldown(3000.0), &cooldown(1200.0), &surge(), &observe_only());
+    for importance in ["critical", "high"] {
+        let route = recommend_route(&pools, &request("code", None, Some(importance)));
+        assert_eq!(route["recommended"]["pool_id"], "antigravity-3p", "{importance}");
+        assert_eq!(route["recommended"]["can_dispatch"], false);
+        assert_eq!(route["recommended"]["model_fit"], "best_fit");
+        assert_eq!(route["recommended"]["wait_seconds"], 1200);
+        assert_eq!(route["quality_hold"], true);
+        assert_eq!(route["offload_suppressed"], true);
+        assert!(route["offload_suppressed_reason"].as_str().unwrap().contains("antigravity-gemini"));
+        let guidance = route["routing_guidance"].as_str().unwrap();
+        assert!(guidance.contains("Quality hold") && guidance.contains("antigravity-3p"), "{guidance}");
+        let ids = candidate_ids(&route);
+        assert_eq!(ids[0], "antigravity-3p");
+        let gemini = route["candidates"].as_array().unwrap().iter().find(|c| c["pool_id"] == "antigravity-gemini").unwrap();
+        assert_eq!(gemini["model_fit"], "fallback");
+        assert_eq!(gemini["can_dispatch"], true);
+        assert!(ids.iter().position(|id| *id == "antigravity-gemini").unwrap() > 0);
+    }
+}
+
+#[test]
+fn hold_breaks_wait_ties_by_preference_order() {
+    let pools = four_pools(&cooldown(1500.0), &cooldown(1500.0), &surge(), &surge());
+    let route = recommend_route(&pools, &request("code", Some("bug-fix"), None));
+    assert_eq!(route["recommended"]["pool_id"], "claude");
+    assert_eq!(route["quality_hold"], true);
+    let faster_first = four_pools(&cooldown(2500.0), &cooldown(1500.0), &surge(), &surge());
+    let route = recommend_route(&faster_first, &request("code", Some("bug-fix"), None));
+    assert_eq!(route["recommended"]["pool_id"], "antigravity-3p");
+}
+
+#[test]
+fn hold_without_any_fallback_still_reports_suppression() {
+    let pools = four_pools(&cooldown(900.0), &cooldown(1800.0), &observe_only(), &observe_only());
+    let route = recommend_route(&pools, &request("architecture", None, None));
+    assert_eq!(route["recommended"]["pool_id"], "claude");
+    assert_eq!(route["quality_hold"], true);
+    assert_eq!(route["offload_suppressed"], true);
+    assert!(route["offload_suppressed_reason"].as_str().unwrap().contains("no surplus pool"));
+}
+
+#[test]
+fn routine_code_still_offloads_to_surplus_gemini() {
+    for claude_state in [conserve(), cooldown(2000.0)] {
+        let pools = four_pools(&claude_state, &cooldown(2400.0), &surge(), &observe_only());
+        let route = recommend_route(&pools, &request("code", None, None));
+        assert_eq!(route["recommended"]["pool_id"], "antigravity-gemini");
+        assert_eq!(route["recommended"]["model_fit"], "fallback");
+        assert_eq!(route["quality_priority"], false);
+        assert_eq!(route["offload_suppressed"], false);
+        assert_eq!(route["quality_hold"], false);
+        assert_eq!(route["offloaded_from"], "claude");
+        assert!(route["offload_reason"].as_str().unwrap().contains("antigravity-gemini"));
+        assert!(route["routing_guidance"].as_str().unwrap().contains("importance=normal"));
+    }
+}
+
+#[test]
+fn explicit_normal_importance_lets_bug_fix_offload() {
+    let pools = four_pools(&conserve(), &conserve(), &surge(), &observe_only());
+    let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some("normal")));
+    assert_eq!(route["recommended"]["pool_id"], "antigravity-gemini");
+    assert_eq!(route["offload_suppressed"], false);
+}
+
+#[test]
+fn review_and_research_with_observe_only_grok_pick_gemini() {
+    let pools = four_pools(&standard(), &standard(), &standard(), &observe_only());
+    for role in ["review", "research"] {
+        for (urgency, importance) in [("normal", None), ("high", None), ("normal", Some("high")), ("normal", Some("critical"))] {
+            let route = recommend_route(
+                &pools,
+                &RouteRequest { task_kind: "general", role: Some(role), urgency, importance },
+            );
+            let label = format!("{role} {urgency} {importance:?}");
+            assert_eq!(route["recommended"]["pool_id"], "antigravity-gemini", "{label}");
+            assert_eq!(route["recommended"]["can_dispatch"], true, "{label}");
+            assert_eq!(route["recommended"]["model_fit"], "best_fit", "{label}");
+            assert_eq!(route["quality_hold"], false, "{label}");
+        }
+    }
+    let by_kind = recommend_routing(&pools, "review", "normal");
+    assert_eq!(by_kind["recommended"]["pool_id"], "antigravity-gemini");
+}
+
+#[test]
+fn quality_work_falls_back_when_best_fit_pools_are_unmetered() {
+    let pools = four_pools(&standard(), &standard(), &observe_only(), &observe_only());
+    let route = recommend_route(&pools, &request("research", None, Some("high")));
+    assert_eq!(route["recommended"]["pool_id"], "claude");
+    assert_eq!(route["recommended"]["model_fit"], "fallback");
+    assert_eq!(route["quality_hold"], false);
+    assert_eq!(route["offload_suppressed"], false);
+    assert!(route["routing_guidance"].as_str().unwrap().contains("fell back"));
+}
+
+#[test]
+fn quality_work_with_no_dispatchable_pool_reports_blocked_primary() {
+    let pools = four_pools(&observe_only(), &observe_only(), &observe_only(), &observe_only());
+    let route = recommend_route(&pools, &request("code", None, Some("critical")));
+    assert_eq!(route["recommended"]["can_dispatch"], false);
+    assert_eq!(route["quality_hold"], false);
+    assert_eq!(route["recommended"]["max_subagents"], 0);
+}
+
+#[test]
+fn dispatchable_best_fit_wins_over_higher_scoring_fallback() {
+    let pools = four_pools(&standard(), &conserve(), &surge(), &surge());
+    let route = recommend_route(&pools, &request("code", None, Some("critical")));
+    assert_eq!(route["recommended"]["pool_id"], "claude");
+    assert_eq!(route["offload_suppressed"], false);
+    let ids = candidate_ids(&route);
+    assert_eq!(&ids[..2], ["claude", "antigravity-3p"]);
+}
+
+#[test]
+fn route_with_split_reuses_the_single_routing_engine() {
+    let pools = four_pools(&burn(), &surge(), &surge(), &observe_only());
+    let with_split = recommend_route_with_split(&pools, &request("code", Some("feature"), None));
+    let plain = recommend_route(&pools, &request("code", Some("feature"), None));
+    assert!(!with_split["swarm_split"].as_object().unwrap().is_empty());
+    let mut stripped = with_split.clone();
+    stripped.as_object_mut().unwrap().remove("swarm_split");
+    assert_eq!(stripped, plain);
+    let legacy = annona::pacing::recommend_routing_with_split(&pools, "code", "normal");
+    assert_eq!(legacy, with_split);
+}
+
+#[test]
+fn economy_policy_guidance_keeps_critical_work_on_best_fit() {
+    for mode in ["CONSERVE", "COOLDOWN"] {
+        let (operating, policy) = build_subagent_policy(mode, None, Some(5));
+        assert_eq!(operating, "ECONOMY");
+        let guidance = policy["guidance"].as_str().unwrap();
+        assert!(guidance.contains("importance=normal"), "{mode}");
+        assert!(guidance.contains("high/critical"), "{mode}");
+        assert!(guidance.contains("best-fit"), "{mode}");
+    }
+}
+
+#[test]
+fn quality_priority_clears_lower_fit_offload_targets_in_route_policy() {
+    let mut pools = four_pools(&conserve(), &cooldown(600.0), &surge(), &observe_only());
+    apply_cross_provider_offload(&mut pools);
+    assert_eq!(pools[0]["pacing"]["subagent_policy"]["offload_to_pool"], "antigravity-gemini");
+
+    let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some("critical")));
+    assert_eq!(route["recommended"]["pool_id"], "claude");
+    assert_eq!(route["offload_suppressed"], true);
+    assert_eq!(route["subagent_policy"]["offload_recommended"], false);
+    assert!(route["subagent_policy"]["offload_to_pool"].is_null());
+    assert!(route["subagent_policy"]["offload_targets"].as_array().unwrap().is_empty());
+    assert!(route["recommended"]["subagent_policy"]["offload_to_pool"].is_null());
 }

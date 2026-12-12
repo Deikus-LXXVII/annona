@@ -7,7 +7,7 @@ use crate::collectors::{default_collector, CollectorFn};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::ipc;
-use crate::pacing::{recommend_routing_with_split, TASK_KINDS};
+use crate::pacing::{recommend_route_with_split, RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
 use crate::store::Store;
 use crate::util::{
     display_value, finite, now_ts, parse_iso_timestamp, scrub_text, truncate_chars, truthy,
@@ -69,11 +69,13 @@ pub fn tools() -> &'static Value {
             },
             {
                 "name": "annona_route",
-                "description": "Recommend best pool, BURN/STANDARD/ECONOMY mode, subagent bounds, and cross-provider offload for a task kind.",
+                "description": "Quality-first routing by pstack role and importance: recommend best pool, BURN/STANDARD/ECONOMY mode, subagent bounds, and cross-provider offload. High/critical tasks stay on the best-fit model/pool under tight limits; only routine (normal) work offloads.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "task_kind": {"type": "string", "enum": TASK_KINDS, "default": "general"},
+                        "role": {"type": "string", "enum": PSTACK_ROLES},
+                        "importance": {"type": "string", "enum": IMPORTANCE_LEVELS},
                         "urgency": {"type": "string", "enum": ["normal", "high"], "default": "normal"},
                         "refresh": {"type": "boolean", "default": false},
                         "verbose": {"type": "boolean", "default": false}
@@ -226,6 +228,7 @@ fn compact_recommendation(recommended: &Value) -> Value {
         "gap_pct": field("gap_pct"),
         "min_subagents": field("min_subagents"),
         "max_subagents": field("max_subagents"),
+        "model_fit": field("model_fit"),
         "consolidate_tasks": consolidate,
         "wait_seconds": recommended.get("wait_seconds").cloned().unwrap_or(Value::from(0)),
     })
@@ -251,23 +254,47 @@ pub fn compact_route(route: &Value) -> Value {
                         "operating_mode": field("operating_mode"),
                         "remaining_pct": field("remaining_pct"),
                         "can_dispatch": field("can_dispatch"),
+                        "model_fit": field("model_fit"),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
     let mut out = Map::new();
-    out.insert("task_kind".to_string(), route.get("task_kind").cloned().unwrap_or(Value::Null));
-    out.insert(
-        "operating_mode".to_string(),
-        route.get("operating_mode").cloned().unwrap_or(Value::Null),
-    );
+    for key in [
+        "role",
+        "task_kind",
+        "pstack_model",
+        "recommended_models",
+        "importance",
+        "quality_priority",
+        "operating_mode",
+    ] {
+        out.insert(key.to_string(), route.get(key).cloned().unwrap_or(Value::Null));
+    }
     out.insert("recommended".to_string(), recommended);
+    let flagged = |key: &str| route.get(key).is_some_and(truthy);
+    if flagged("quality_hold") {
+        out.insert("quality_hold".to_string(), Value::Bool(true));
+    }
     if let Some(from) = route.get("offloaded_from").filter(|value| truthy(value)) {
         out.insert("offloaded_from".to_string(), from.clone());
         out.insert(
             "offload_reason".to_string(),
             route.get("offload_reason").cloned().unwrap_or(Value::Null),
+        );
+    }
+    if flagged("offload_suppressed") {
+        out.insert("offload_suppressed".to_string(), Value::Bool(true));
+        out.insert(
+            "offload_suppressed_reason".to_string(),
+            route.get("offload_suppressed_reason").cloned().unwrap_or(Value::Null),
+        );
+    }
+    if flagged("offload_suppressed") || flagged("quality_hold") {
+        out.insert(
+            "routing_guidance".to_string(),
+            route.get("routing_guidance").cloned().unwrap_or(Value::Null),
         );
     }
     if let Some(split) = route
@@ -414,6 +441,10 @@ fn text_argument<'a>(arguments: &'a Map<String, Value>, key: &str, default: &'a 
     arguments.get(key).and_then(Value::as_str).unwrap_or(default)
 }
 
+fn optional_text_argument<'a>(arguments: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    arguments.get(key).and_then(Value::as_str)
+}
+
 fn current_overview(context: &McpContext, store: &Store, refresh: bool) -> Result<Value> {
     if !refresh {
         if let Some(cached) = store.load_latest_overview()? {
@@ -477,10 +508,14 @@ fn execute_tool(context: &McpContext, store: &Store, name: &str, arguments: &Map
                 .get("pools")
                 .and_then(Value::as_array)
                 .unwrap_or(&no_pools);
-            let route = recommend_routing_with_split(
+            let route = recommend_route_with_split(
                 pools,
-                text_argument(arguments, "task_kind", "general"),
-                text_argument(arguments, "urgency", "normal"),
+                &RouteRequest {
+                    task_kind: text_argument(arguments, "task_kind", "general"),
+                    role: optional_text_argument(arguments, "role"),
+                    urgency: text_argument(arguments, "urgency", "normal"),
+                    importance: optional_text_argument(arguments, "importance"),
+                },
             );
             Ok(if flag(arguments, "verbose") { route } else { compact_route(&route) })
         }
@@ -521,11 +556,17 @@ fn daemon_tool(context: &McpContext, name: &str, arguments: &Map<String, Value>)
             {
                 return Ok(None);
             }
-            let target = format!(
-                "/api/route?task_kind={}&urgency={}{compact_suffix}",
+            let mut target = format!(
+                "/api/route?task_kind={}&urgency={}",
                 ipc::encode_query_component(text_argument(arguments, "task_kind", "general")),
                 ipc::encode_query_component(text_argument(arguments, "urgency", "normal")),
             );
+            for key in ["role", "importance"] {
+                if let Some(value) = optional_text_argument(arguments, key) {
+                    target.push_str(&format!("&{key}={}", ipc::encode_query_component(value)));
+                }
+            }
+            target.push_str(compact_suffix);
             ipc::get_json(&socket, &target)
         }
         "annona_history" => {

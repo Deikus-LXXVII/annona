@@ -32,6 +32,7 @@ cd annona
 ./install.sh
 annona status --refresh
 annona route --task-kind code
+annona route --role bug-fix --importance critical
 ```
 
 `install.sh` builds `target/release/annona`, installs it to `~/.local/bin/annona`, links `annona-mcp` and `annona-daemon` to it, and runs `annona doctor`. The binary picks its role from the name it is started under: `annona-mcp` runs the stdio MCP server, `annona-daemon` runs the HTTP/Prometheus daemon, and `annona` runs the CLI.
@@ -46,13 +47,36 @@ annona serve
 
 - `GET /health` — daemon version and uptime
 - `GET /api/status?refresh=0|1` — all quota pools, pacing gaps, projections, and modes
-- `GET /api/route?task_kind=code&urgency=normal` — ranked provider/pool recommendation
+- `GET /api/route?task_kind=code&role=bug-fix&importance=high&urgency=normal` — quality-first provider/pool recommendation (`role` and `importance` are optional; unknown values return `400`)
 - `GET /api/history?pool_id=claude&hours=168` — historical weekly burn trajectory
 - `GET /metrics` — Prometheus exposition format
 - `POST /api/probe` — cooldown-protected live refresh (`{"provider":"all"}`)
 - `POST /api/anchor` — set manual anchor (`{"pool_id":"cursor-grok","used_pct":40,"resets_at":"2026-12-14T08:00:00Z"}`)
 
 Non-loopback binds refuse to start without `ANNONA_TOKEN` (unless `ANNONA_ALLOW_UNAUTH_REMOTE=1` is set). On macOS, `ANNONA_USE_KEYCHAIN=1` reads the token from the Keychain item `annona-token`. `ANNONA_HOST` accepts a comma-separated list of IPv4 and IPv6 addresses, and `ANNONA_PORT` defaults to `8766`.
+
+## pstack roles and quality-first routing
+
+`annona_route`, `annona route --role`, and `GET /api/route?role=` route by pstack 0.9.185 role. Each role names a pstack model, a set of best-fit pools, and a default importance. Without `role`, `task_kind` picks one: `code` -> `feature`, `architecture` -> `strongest-judgment`, `review` -> `review`, `research` -> `research`, anything else -> `general`.
+
+| Role | Task kind | Tier / model | Best-fit pools | Default importance |
+| --- | --- | --- | --- | --- |
+| `feature`, `refactoring`, `no-comments` | code | worker / sonnet | claude, antigravity-3p | normal |
+| `bug-fix`, `perf-issue`, `hillclimb` | code | default / opus | claude, antigravity-3p | high |
+| `judgment` | architecture | default / opus | claude, antigravity-3p | high |
+| `strongest-judgment` | architecture | strongest / fable | claude, antigravity-3p | critical |
+| `thermos` | review | default / opus | claude, antigravity-3p | high |
+| `swarm` | general | worker / sonnet | all four pools | normal |
+| `arena`, `interrogate` | general, review | panel / panel | all four pools | high |
+| `review` | review | cross-provider / grok | cursor-grok, antigravity-gemini, claude, antigravity-3p | normal |
+| `research` | research | cross-provider / grok | cursor-grok, antigravity-gemini | normal |
+| `general` | general | balanced / sonnet | claude, antigravity-gemini, antigravity-3p, cursor-grok | normal |
+
+`importance` is `normal`, `high`, or `critical`. A caller value wins; otherwise the role default applies, and `urgency=high` lifts a `normal` default to `high`.
+
+- **`normal`** work follows quota headroom across every pool the role allows, so routine work offloads to a surplus pool (`offloaded_from`, `offload_reason`).
+- **`high` and `critical`** work (`quality_priority: true`) stays on the role's best-fit pools even in `CONSERVE`/`ECONOMY`. A same-family pool with headroom (`antigravity-3p` for `claude`) is used first. Annona never offloads it to a lower-fit pool that has surplus, and it sets `offload_suppressed` with a reason. When every best-fit pool is in `COOLDOWN`, the route holds on the one that recovers first (`quality_hold: true`, `can_dispatch: false`, `wait_seconds`) and lists lower-fit pools only as `model_fit: "fallback"` alternatives. When no best-fit pool is dispatchable or recovering, it falls back to the best dispatchable pool.
+- Every candidate carries `model_fit` (`best_fit` or `fallback`). Compact `annona_route` output adds `routing_guidance` whenever a hold or suppression applies.
 
 ## Rate-limit guard and swarm split
 

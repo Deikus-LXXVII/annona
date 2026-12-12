@@ -11,7 +11,7 @@ use crate::daemon::run_daemon;
 use crate::error::{Error, Result};
 use crate::mcp::{run_stdio, McpContext};
 use crate::metrics::render_prometheus_metrics;
-use crate::pacing::{recommend_routing_with_split, TASK_KINDS};
+use crate::pacing::{recommend_route_with_split, RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
 use crate::store::Store;
 use crate::updater;
 use crate::util::{now_ts, parse_iso_timestamp, which};
@@ -29,7 +29,7 @@ struct CommandSpec {
 const COMMANDS: [CommandSpec; 10] = [
     CommandSpec { name: "doctor", help: "verify quota collectors and print summary", flags: &[], options: &[], positionals: &[], required_options: &[] },
     CommandSpec { name: "status", help: "print live quota status and pacing modes", flags: &["--refresh", "--prometheus"], options: &[], positionals: &[], required_options: &[] },
-    CommandSpec { name: "route", help: "recommend best provider pool and concurrency for a task", flags: &["--refresh"], options: &["--task-kind", "--urgency"], positionals: &[], required_options: &[] },
+    CommandSpec { name: "route", help: "recommend best provider pool and concurrency for a task", flags: &["--refresh"], options: &["--task-kind", "--role", "--urgency", "--importance"], positionals: &[], required_options: &[] },
     CommandSpec { name: "history", help: "print historical quota snapshots", flags: &[], options: &["--pool-id", "--hours"], positionals: &[], required_options: &[] },
     CommandSpec { name: "anchor", help: "set manual calibration anchor for a pool", flags: &[], options: &["--used", "--resets-at", "--note"], positionals: &["pool_id"], required_options: &["--used", "--resets-at"] },
     CommandSpec { name: "probe", help: "run cooldown-protected live quota probe", flags: &["--force"], options: &["--provider"], positionals: &[], required_options: &[] },
@@ -161,6 +161,14 @@ fn choice_option<'a>(parsed: &'a ParsedArgs, name: &str, choices: &[&str], defau
     }
 }
 
+fn optional_choice_option<'a>(parsed: &'a ParsedArgs, name: &str, choices: &[&str]) -> std::result::Result<Option<&'a str>, String> {
+    match parsed.option(name) {
+        None => Ok(None),
+        Some(given) if choices.contains(&given) => Ok(Some(given)),
+        Some(given) => Err(choice_error(name, given, choices)),
+    }
+}
+
 fn number_option<T: std::str::FromStr>(parsed: &ParsedArgs, name: &str, kind: &str, default: T) -> std::result::Result<T, String> {
     match parsed.option(name) {
         None => Ok(default),
@@ -227,12 +235,12 @@ fn run_status(config: &Config, parsed: &ParsedArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_route(config: &Config, parsed: &ParsedArgs, task_kind: &str, urgency: &str) -> Result<()> {
+fn run_route(config: &Config, parsed: &ParsedArgs, request: &RouteRequest) -> Result<()> {
     let store = Store::open(&config.db_path())?;
     let overview = current_or_collect(config, &store, parsed.flag("--refresh"))?;
     let no_pools = Vec::new();
     let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
-    emit_line(&pretty(&recommend_routing_with_split(pools, task_kind, urgency)));
+    emit_line(&pretty(&recommend_route_with_split(pools, request)));
     Ok(())
 }
 
@@ -341,7 +349,9 @@ fn dispatch_command(spec: &CommandSpec, parsed: &ParsedArgs) -> std::result::Res
         "route" => {
             let task_kind = choice_option(parsed, "--task-kind", &TASK_KINDS, "general")?;
             let urgency = choice_option(parsed, "--urgency", &["normal", "high"], "normal")?;
-            run_route(&config, parsed, task_kind, urgency)
+            let role = optional_choice_option(parsed, "--role", &PSTACK_ROLES)?;
+            let importance = optional_choice_option(parsed, "--importance", &IMPORTANCE_LEVELS)?;
+            run_route(&config, parsed, &RouteRequest { task_kind, role, urgency, importance })
         }
         "history" => {
             let hours = number_option(parsed, "--hours", "int", 168_i64)?;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use annona::mcp::{handle_request, tools, McpContext};
 use annona::store::Store;
 use serde_json::{json, Value};
-use support::{fake_collector, test_config};
+use support::{fake_collector, scenario_collector, test_config};
 
 fn context() -> (tempfile::TempDir, McpContext) {
     let directory = tempfile::tempdir().unwrap();
@@ -232,4 +232,88 @@ fn stdio_server_speaks_json_lines_through_the_symlink_name() {
     assert_eq!(invalid["error"]["code"], -32600);
     drop(stdin);
     assert!(child.wait().unwrap().success());
+}
+
+fn scenario_context(states: [&'static str; 4]) -> (tempfile::TempDir, McpContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path());
+    let store = Arc::new(Store::open(&config.db_path()).unwrap());
+    let context = McpContext::new(config).with_store(store).with_collector(scenario_collector(states));
+    (directory, context)
+}
+
+#[test]
+fn route_schema_exposes_pstack_roles_and_importance() {
+    let route = tools()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "annona_route")
+        .unwrap()
+        .clone();
+    let properties = &route["inputSchema"]["properties"];
+    assert_eq!(properties["role"]["enum"], json!(annona::pacing::PSTACK_ROLES));
+    assert_eq!(properties["importance"]["enum"], json!(["normal", "high", "critical"]));
+    assert!(route["description"].as_str().unwrap().contains("pstack"));
+    assert!(route["description"].as_str().unwrap().contains("High/critical"));
+}
+
+#[test]
+fn route_rejects_invalid_role_and_importance() {
+    let (_directory, context) = context();
+    assert!(error_text(&call(&context, "annona_route", json!({"role": "wizard"}))).contains("role must be one of ['feature', 'refactoring', 'bug-fix'"));
+    assert!(error_text(&call(&context, "annona_route", json!({"importance": "urgent"}))).contains("importance must be one of ['normal', 'high', 'critical']"));
+    assert!(error_text(&call(&context, "annona_route", json!({"role": 3}))).contains("role must be string"));
+}
+
+#[test]
+fn compact_route_keeps_critical_code_on_claude_under_tight_limits() {
+    let (_directory, context) = scenario_context(["conserve", "conserve", "surge", "observe"]);
+    let compact = payload(&call(&context, "annona_route", json!({"task_kind": "code", "importance": "critical", "refresh": true})));
+    assert_eq!(compact["role"], "feature");
+    assert_eq!(compact["task_kind"], "code");
+    assert_eq!(compact["pstack_model"], "sonnet");
+    assert_eq!(compact["recommended_models"], json!(["claude-sonnet-5-5"]));
+    assert_eq!(compact["importance"], "critical");
+    assert_eq!(compact["quality_priority"], true);
+    assert_eq!(compact["operating_mode"], "ECONOMY");
+    assert_eq!(compact["recommended"]["pool_id"], "claude");
+    assert_eq!(compact["recommended"]["model_fit"], "best_fit");
+    assert_eq!(compact["offload_suppressed"], true);
+    assert!(compact["offload_suppressed_reason"].as_str().unwrap().contains("antigravity-gemini"));
+    assert!(compact["routing_guidance"].as_str().unwrap().contains("limits are tight"));
+    assert!(compact.get("quality_hold").is_none());
+    assert!(compact.get("offloaded_from").is_none());
+    let gemini = compact["alternatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|alternative| alternative["pool_id"] == "antigravity-gemini")
+        .unwrap();
+    assert_eq!(gemini["model_fit"], "fallback");
+}
+
+#[test]
+fn compact_route_reports_quality_hold_and_role_fields() {
+    let (_directory, context) = scenario_context(["cooldown", "cooldown", "surge", "observe"]);
+    let held = payload(&call(&context, "annona_route", json!({"role": "bug-fix", "refresh": true})));
+    assert_eq!(held["role"], "bug-fix");
+    assert_eq!(held["pstack_model"], "opus");
+    assert_eq!(held["importance"], "high");
+    assert_eq!(held["quality_hold"], true);
+    assert_eq!(held["offload_suppressed"], true);
+    assert_eq!(held["recommended"]["can_dispatch"], false);
+    assert!(held["routing_guidance"].as_str().unwrap().contains("Quality hold"));
+    let routine = payload(&call(&context, "annona_route", json!({"task_kind": "code"})));
+    assert_eq!(routine["recommended"]["pool_id"], "antigravity-gemini");
+    assert_eq!(routine["recommended"]["model_fit"], "fallback");
+    assert_eq!(routine["offloaded_from"], "claude");
+    assert!(routine["offload_reason"].as_str().unwrap().contains("antigravity-gemini"));
+    assert!(routine.get("offload_suppressed").is_none());
+    assert!(routine.get("quality_hold").is_none());
+    assert!(routine.get("routing_guidance").is_none());
+    let verbose = payload(&call(&context, "annona_route", json!({"role": "swarm", "verbose": true})));
+    assert_eq!(verbose["pstack_skill"], "swarm");
+    assert!(verbose["routing_guidance"].is_string());
+    assert!(verbose["candidates"][0]["model_fit"].is_string());
 }

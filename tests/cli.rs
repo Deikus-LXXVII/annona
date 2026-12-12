@@ -45,6 +45,9 @@ fn usage_errors_exit_with_code_two() {
         vec!["bogus"],
         vec!["route", "--task-kind", "sleep"],
         vec!["route", "--urgency"],
+        vec!["route", "--role", "wizard"],
+        vec!["route", "--importance", "urgent"],
+        vec!["route", "--role"],
         vec!["history", "--hours", "many"],
         vec!["anchor"],
         vec!["anchor", "pool"],
@@ -188,4 +191,25 @@ fn serve_subcommand_answers_health_and_stops_on_sigterm() {
     let killed = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
     assert!(killed.success());
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn route_accepts_role_and_importance_flags() {
+    let directory = tempfile::tempdir().unwrap();
+    let route = run(None, &["route", "--role", "bug-fix", "--importance", "critical", "--refresh"], directory.path());
+    assert!(route.status.success(), "{}", String::from_utf8_lossy(&route.stderr));
+    let body = stdout_json(&route);
+    assert_eq!(body["role"], "bug-fix");
+    assert_eq!(body["task_kind"], "code");
+    assert_eq!(body["pstack_model"], "opus");
+    assert_eq!(body["importance"], "critical");
+    assert_eq!(body["quality_priority"], true);
+    assert!(body["routing_guidance"].is_string());
+    let defaulted = run(None, &["route", "--task-kind", "architecture"], directory.path());
+    let defaulted = stdout_json(&defaulted);
+    assert_eq!(defaulted["role"], "strongest-judgment");
+    assert_eq!(defaulted["importance"], "critical");
+    let rejected = run(None, &["route", "--role", "wizard"], directory.path());
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--role"));
 }
