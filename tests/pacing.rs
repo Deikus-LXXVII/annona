@@ -842,4 +842,21 @@ fn quality_priority_clears_lower_fit_offload_targets_in_route_policy() {
     assert!(route["subagent_policy"]["offload_to_pool"].is_null());
     assert!(route["subagent_policy"]["offload_targets"].as_array().unwrap().is_empty());
     assert!(route["recommended"]["subagent_policy"]["offload_to_pool"].is_null());
+    assert_eq!(route["candidates"][0]["pool_id"], "claude");
+    assert_eq!(route["candidates"][0]["subagent_policy"]["offload_recommended"], false);
+    assert!(route["candidates"][0]["subagent_policy"]["offload_to_pool"].is_null());
+    assert!(route["candidates"][0]["subagent_policy"]["offload_targets"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn blocked_lower_fit_cooldown_never_outranks_unmetered_best_fit() {
+    let pools = four_pools(&observe_only(), &observe_only(), &cooldown(600.0), &observe_only());
+    let route = recommend_route(&pools, &request("code", Some("bug-fix"), None));
+    assert_eq!(route["recommended"]["pool_id"], "claude");
+    assert_eq!(route["recommended"]["model_fit"], "best_fit");
+    assert_eq!(route["recommended"]["can_dispatch"], false);
+    assert_eq!(route["quality_hold"], false);
+    let guidance = route["routing_guidance"].as_str().unwrap();
+    assert!(guidance.contains("no pool is currently dispatchable"), "{guidance}");
+    assert!(!guidance.contains("routed within best-fit"), "{guidance}");
 }

@@ -1026,9 +1026,19 @@ fn apply_quality_order(candidates: &mut Vec<Candidate>) -> QualityOutcome {
             QualityOutcome { hold: true, fell_back: false }
         }
         None => {
-            order_by_score(candidates);
-            let fell_back = candidates.first().is_some_and(|candidate| candidate.can_dispatch);
-            QualityOutcome { hold: false, fell_back }
+            let any_dispatchable = candidates.iter().any(|candidate| candidate.can_dispatch);
+            if any_dispatchable {
+                order_by_score(candidates);
+                QualityOutcome { hold: false, fell_back: true }
+            } else {
+                candidates.sort_by(|left, right| {
+                    right
+                        .best_fit
+                        .cmp(&left.best_fit)
+                        .then(right.score.total_cmp(&left.score))
+                });
+                QualityOutcome { hold: false, fell_back: false }
+            }
         }
     }
 }
@@ -1100,6 +1110,13 @@ fn routing_guidance(
             "importance={importance}: no best-fit pool ({}) is dispatchable or recovering; fell back to '{}'. {reminder}",
             profile.best_fit_pools.join(", "),
             primary.pool_id
+        );
+    }
+    if !primary.can_dispatch {
+        let pool_kind = if primary.best_fit { "best-fit pool" } else { "pool" };
+        return format!(
+            "importance={importance}: no pool is currently dispatchable for role '{}' ({pool_kind} '{}' is {}). {reminder}",
+            profile.role, primary.pool_id, primary.mode
         );
     }
     if primary.operating_mode == "ECONOMY" {
@@ -1187,26 +1204,28 @@ pub fn recommend_route(pools: &[Value], request: &RouteRequest) -> Value {
         None => (Value::Null, Value::Null),
     };
 
-    let operating_mode = primary
-        .map(|candidate| Value::from(candidate.operating_mode.as_str()))
-        .unwrap_or_else(|| Value::from("ECONOMY"));
-    let raw_policy = primary
-        .and_then(|candidate| candidate.entry.get("subagent_policy").cloned())
-        .unwrap_or_else(|| build_subagent_policy("COOLDOWN", None, Some(0)).1);
-    let subagent_policy = if quality_priority {
-        align_policy_with_quality(raw_policy, profile.best_fit_pools)
-    } else {
-        raw_policy
-    };
-    let recommended = primary.map(|candidate| {
-        let mut entry = candidate.entry.clone();
-        if quality_priority {
-            if let Some(object) = entry.as_object_mut() {
-                object.insert("subagent_policy".to_string(), subagent_policy.clone());
+    if quality_priority {
+        for candidate in &mut candidates {
+            if let Some(object) = candidate.entry.as_object_mut() {
+                if let Some(policy) = object.get("subagent_policy").cloned() {
+                    object.insert(
+                        "subagent_policy".to_string(),
+                        align_policy_with_quality(policy, profile.best_fit_pools),
+                    );
+                }
             }
         }
-        entry
-    });
+    }
+
+    let operating_mode = candidates
+        .first()
+        .map(|candidate| Value::from(candidate.operating_mode.as_str()))
+        .unwrap_or_else(|| Value::from("ECONOMY"));
+    let subagent_policy = candidates
+        .first()
+        .and_then(|candidate| candidate.entry.get("subagent_policy").cloned())
+        .unwrap_or_else(|| build_subagent_policy("COOLDOWN", None, Some(0)).1);
+    let recommended = candidates.first().map(|candidate| candidate.entry.clone());
     let entries: Vec<Value> = candidates.into_iter().map(|candidate| candidate.entry).collect();
 
     let mut route = Map::new();
