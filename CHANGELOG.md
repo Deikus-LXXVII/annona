@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 - New MCP tools `annona_plan` and `annona_reserve`, with `POST /api/plan` and `POST /api/reserve`. `annona_plan` routes a batch of tasks and answers `start_now`, `queue`, or `combine` per task. Each `start_now` creates a 30-minute reservation keyed by the assignment `route_id`, so agents that run at once share pool concurrency limits (`antigravity-gemini` 3, other pools their mode `max_subagents`) and run one `heavy_build` per host. `annona_reserve` confirms, heartbeats, or releases a reservation; repeating `confirm` or `release` is safe. Expired reservations are swept on every plan, reserve, and route call.
 - New `reservations` table. Plans run in one `BEGIN IMMEDIATE` transaction on the shared SQLite file and also work when the daemon is down.
