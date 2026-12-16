@@ -309,10 +309,20 @@ fn route_endpoint_accepts_role_and_importance() {
     assert_eq!(body["pstack_model"], "opus");
     assert_eq!(body["importance"], "critical");
     assert_eq!(body["recommended"]["pool_id"], "claude");
-    assert_eq!(body["offload_suppressed"], true);
+    assert_eq!(body["offload_suppressed"], false);
+    let candidate_pools: Vec<&str> = body["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["pool_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(candidate_pools, ["claude", "antigravity-3p"]);
     let compact = request(server.address, "GET", "/api/route?role=feature&importance=high&compact=1", &authorized(), None).json();
     assert_eq!(compact["recommended"]["pool_id"], "claude");
-    assert_eq!(compact["offload_suppressed"], true);
+    assert!(compact.get("offload_suppressed").is_none());
+    let reviewer = request(server.address, "GET", "/api/route?role=thermos&importance=critical&compact=1", &authorized(), None).json();
+    assert_eq!(reviewer["recommended"]["pool_id"], "claude");
+    assert_eq!(reviewer["offload_suppressed"], true);
     let routine = request(server.address, "GET", "/api/route?task_kind=code", &authorized(), None).json();
     assert_eq!(routine["recommended"]["pool_id"], "antigravity-gemini");
     assert_eq!(routine["offload_suppressed"], false);

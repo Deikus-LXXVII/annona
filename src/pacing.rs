@@ -1125,9 +1125,13 @@ fn routing_guidance(
             || "no lower-fit pool is dispatchable".to_string(),
             |pool| format!("lower-fit pool '{}' stays a fallback only", pool.pool_id),
         );
+        let recovery = match primary.recovery_wait {
+            RecoveryWait::Known(seconds) => format!("{seconds}s until recovery"),
+            RecoveryWait::Unknown => "recovery time unknown".to_string(),
+        };
         return format!(
-            "Quality hold: best-fit pool '{}' (pstack model '{}') is in COOLDOWN with {}s until recovery; {skipped}. Wait for it instead of downgrading. {reminder}",
-            primary.pool_id, profile.pstack_model, primary.recovery_wait.seconds()
+            "Quality hold: best-fit pool '{}' (pstack model '{}') is in COOLDOWN ({recovery}); {skipped}. Wait for it instead of downgrading. {reminder}",
+            primary.pool_id, profile.pstack_model
         );
     }
     if outcome.fell_back {

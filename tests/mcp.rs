@@ -279,12 +279,21 @@ fn compact_route_keeps_critical_code_on_claude_under_tight_limits() {
     assert_eq!(compact["operating_mode"], "ECONOMY");
     assert_eq!(compact["recommended"]["pool_id"], "claude");
     assert_eq!(compact["recommended"]["model_fit"], "best_fit");
-    assert_eq!(compact["offload_suppressed"], true);
-    assert!(compact["offload_suppressed_reason"].as_str().unwrap().contains("antigravity-gemini"));
-    assert!(compact["routing_guidance"].as_str().unwrap().contains("limits are tight"));
+    assert!(compact.get("offload_suppressed").is_none());
     assert!(compact.get("quality_hold").is_none());
     assert!(compact.get("offloaded_from").is_none());
-    let gemini = compact["alternatives"]
+    let feature_alternatives = compact.get("alternatives").and_then(Value::as_array).cloned().unwrap_or_default();
+    assert!(feature_alternatives.iter().all(|alternative| alternative["pool_id"] != "antigravity-gemini"));
+
+    let reviewer = payload(&call(&context, "annona_route", json!({"role": "thermos", "importance": "critical", "refresh": true})));
+    assert_eq!(reviewer["recommended"]["pool_id"], "claude");
+    assert_eq!(reviewer["recommended"]["model_fit"], "best_fit");
+    assert_eq!(reviewer["offload_suppressed"], true);
+    assert!(reviewer["offload_suppressed_reason"].as_str().unwrap().contains("antigravity-gemini"));
+    assert!(reviewer["routing_guidance"].as_str().unwrap().contains("limits are tight"));
+    assert!(reviewer.get("quality_hold").is_none());
+    assert!(reviewer.get("offloaded_from").is_none());
+    let gemini = reviewer["alternatives"]
         .as_array()
         .unwrap()
         .iter()

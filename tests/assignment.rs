@@ -3,9 +3,14 @@ mod support;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use annona::assignment::{new_route_id, route_with_assignment_at, AssignmentFilters};
+use annona::assignment::{
+    allowed_models, evaluate_route, new_route_id, route_with_assignment_at, AssignmentFilters, Decision, POOL_REGISTRY,
+};
 use annona::mcp::{handle_request, tools, McpContext};
-use annona::pacing::{apply_cross_provider_offload, evaluate_pool_pacing, PacingInput, RouteRequest};
+use annona::pacing::{
+    apply_cross_provider_offload, evaluate_pool_pacing, resolve_route_importance, resolve_route_profile, PacingInput,
+    RouteRequest, ROLE_PROFILES,
+};
 use annona::store::Store;
 use serde_json::{json, Value};
 use support::{request, scenario_collector, start_server, test_config};
@@ -241,7 +246,7 @@ fn available_models_limits_targets_and_marks_substitution() {
     assert_eq!(assignment["decision"], "dispatch");
     assert_eq!(assignment["target"]["pool_id"], "claude");
     assert_eq!(assignment["target"]["model"], "claude-opus-5-5");
-    assert_eq!(assignment["reason"], "model_substituted");
+    assert_eq!(assignment["reason"], "best_fit");
 
     let exact = route(&store, &all_surge(), "bug-fix", None, &filters);
     assert_eq!(exact["assignment"]["target"]["model"], "claude-opus-5-5");
@@ -456,10 +461,20 @@ fn quality_first_behavior_survives_assignment() {
     let critical = route(&store, &claude_tight, "bug-fix", Some("critical"), &AssignmentFilters::default());
     assert_eq!(critical["assignment"]["target"]["pool_id"], "claude");
     assert!(critical["assignment"]["fallback"].is_null());
-    assert_eq!(critical["offload_suppressed"], true);
+    assert_eq!(candidate_pool_ids(&critical), vec!["claude", "antigravity-3p"]);
     let routine = route(&store, &claude_tight, "bug-fix", Some("normal"), &AssignmentFilters::default());
     assert_eq!(routine["assignment"]["target"]["pool_id"], "antigravity-gemini");
     assert_eq!(routine["assignment"]["reason"], "model_substituted");
+
+    let reviewer_tight = overview(vec![
+        ("claude", conserve()),
+        ("antigravity-3p", cooldown(900.0)),
+        ("antigravity-gemini", surge()),
+        ("cursor-grok", surge()),
+    ]);
+    let suppressed = route(&store, &reviewer_tight, "thermos", Some("critical"), &AssignmentFilters::default());
+    assert_eq!(suppressed["assignment"]["target"]["pool_id"], "claude");
+    assert_eq!(suppressed["offload_suppressed"], true);
 
     let both_cooling = overview(vec![
         ("claude", cooldown(1500.0)),
@@ -864,7 +879,7 @@ fn quality_work_never_downgrades_the_primary_model_to_a_lower_tier() {
     let filters = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
     let listed_alternate = route(&store, &all_surge(), "strongest-judgment", None, &filters);
     assert_eq!(listed_alternate["assignment"]["target"]["model"], "claude-opus-5-5");
-    assert_eq!(listed_alternate["assignment"]["reason"], "model_substituted");
+    assert_eq!(listed_alternate["assignment"]["reason"], "best_fit");
 }
 
 #[test]
@@ -982,7 +997,7 @@ fn fallback_is_offered_between_pools_of_equal_fit_for_quality_work() {
     let result = route(&store, &all_surge(), "thermos", None, &claude_author());
     let assignment = &result["assignment"];
     assert_eq!(assignment["decision"], "dispatch");
-    assert_eq!(assignment["reason"], "model_substituted");
+    assert_eq!(assignment["reason"], "lower_fit_pool");
     let primary_pool = assignment["target"]["pool_id"].as_str().unwrap();
     let fallback_pool = assignment["fallback"]["pool_id"].as_str().expect("fallback expected");
     assert_ne!(primary_pool, fallback_pool);
@@ -991,4 +1006,208 @@ fn fallback_is_offered_between_pools_of_equal_fit_for_quality_work() {
     let best_fit_primary = route(&store, &all_surge(), "bug-fix", Some("critical"), &AssignmentFilters::default());
     assert_eq!(best_fit_primary["assignment"]["target"]["pool_id"], "claude");
     assert_eq!(best_fit_primary["assignment"]["fallback"]["pool_id"], "antigravity-3p");
+}
+
+fn observe_only() -> Value {
+    json!({"mode": "OBSERVE_ONLY", "operating_mode": "ECONOMY", "can_dispatch": false, "wait_seconds": 0})
+}
+
+fn only_models(list: &[&str]) -> Vec<String> {
+    models(list)
+}
+
+#[test]
+fn thermos_with_a_claude_author_and_only_a_routine_gemini_model_is_unavailable() {
+    let (_directory, store) = open_store();
+    let hydrogen = only_models(&["gemini-4-hydrogen"]);
+    let filters = AssignmentFilters {
+        author_family: Some("claude"),
+        available_models: Some(&hydrogen),
+        ..AssignmentFilters::default()
+    };
+    let result = route(&store, &all_surge(), "thermos", None, &filters);
+    assert_eq!(result["assignment"]["decision"], "unavailable");
+    assert_eq!(result["assignment"]["reason"], "primary_model_unavailable");
+    assert!(result["assignment"]["target"].is_null());
+}
+
+#[test]
+fn thermos_with_a_claude_author_dispatches_and_falls_back_only_on_allowed_models() {
+    let (_directory, store) = open_store();
+    let result = route(&store, &all_surge(), "thermos", None, &claude_author());
+    let assignment = &result["assignment"];
+    assert_eq!(assignment["decision"], "dispatch");
+    let allowed = ["claude-opus-5-5", "grok-4.7", "gemini-4-neon", "claude-sonnet-5-5"];
+    for slot in ["target", "fallback"] {
+        let model = assignment[slot]["model"].as_str().unwrap_or_else(|| panic!("{slot} missing: {assignment}"));
+        assert!(allowed.contains(&model), "{slot} {model}");
+    }
+    assert_ne!(assignment["fallback"]["model"], "gemini-4-hydrogen");
+
+    let grok_and_hydrogen = only_models(&["grok-4.7", "gemini-4-hydrogen"]);
+    let narrowed = AssignmentFilters {
+        author_family: Some("claude"),
+        available_models: Some(&grok_and_hydrogen),
+        ..AssignmentFilters::default()
+    };
+    let result = route(&store, &all_surge(), "thermos", None, &narrowed);
+    assert_eq!(result["assignment"]["target"]["model"], "grok-4.7");
+    assert!(result["assignment"]["fallback"].is_null(), "{}", result["assignment"]);
+    assert_eq!(candidate_pool_ids(&result), vec!["cursor-grok"]);
+}
+
+#[test]
+fn critical_bug_fix_with_an_unmetered_claude_pool_waits_instead_of_using_gemini() {
+    let (_directory, store) = open_store();
+    let unmetered_claude = overview(vec![("claude", observe_only()), ("antigravity-gemini", surge())]);
+    let result = route(&store, &unmetered_claude, "bug-fix", Some("critical"), &AssignmentFilters::default());
+    let assignment = &result["assignment"];
+    assert_eq!(assignment["decision"], "wait");
+    assert!(assignment["target"].is_null());
+    assert!(assignment["fallback"].is_null());
+    assert!(!candidate_pool_ids(&result).contains(&"antigravity-gemini".to_string()));
+}
+
+#[test]
+fn critical_bug_fix_with_independent_review_and_only_a_routine_gemini_model_is_unavailable() {
+    let (_directory, store) = open_store();
+    let hydrogen = only_models(&["gemini-4-hydrogen"]);
+    for author_family in [None, Some("claude"), Some("gemini")] {
+        let filters = AssignmentFilters {
+            author_family,
+            available_models: Some(&hydrogen),
+            require_independent_review: Some(true),
+        };
+        let result = route(&store, &all_surge(), "bug-fix", Some("critical"), &filters);
+        assert_eq!(result["assignment"]["decision"], "unavailable", "{author_family:?}");
+        assert!(result["assignment"]["target"].is_null(), "{author_family:?}");
+    }
+}
+
+#[test]
+fn swarm_and_general_high_importance_dispatch_only_models_their_role_recommends() {
+    let (_directory, store) = open_store();
+    let grok_only = only_models(&["grok-4.7"]);
+    let filters = AssignmentFilters { available_models: Some(&grok_only), ..AssignmentFilters::default() };
+    for role in ["swarm", "general"] {
+        let result = route(&store, &all_surge(), role, Some("high"), &filters);
+        assert_eq!(result["assignment"]["decision"], "unavailable", "{role}");
+        assert_eq!(result["assignment"]["reason"], "primary_model_unavailable", "{role}");
+        assert!(result["assignment"]["target"].is_null(), "{role}");
+        let routine = route(&store, &all_surge(), role, Some("normal"), &filters);
+        assert_eq!(routine["assignment"]["target"]["model"], "grok-4.7", "{role}");
+        assert_eq!(routine["assignment"]["reason"], "model_substituted", "{role}");
+    }
+    let research = route(&store, &all_surge(), "research", Some("high"), &filters);
+    assert_eq!(research["assignment"]["target"]["model"], "grok-4.7");
+
+    let neon_only = only_models(&["gemini-4-neon"]);
+    let filters = AssignmentFilters { available_models: Some(&neon_only), ..AssignmentFilters::default() };
+    let swarm = route(&store, &all_surge(), "swarm", Some("high"), &filters);
+    assert_eq!(swarm["assignment"]["target"]["model"], "gemini-4-neon");
+    assert_eq!(swarm["assignment"]["reason"], "best_fit");
+}
+
+#[test]
+fn review_models_join_the_allowed_set_only_for_independent_review_roles() {
+    let thermos = resolve_route_profile(&request_for("thermos", None));
+    let bug_fix = resolve_route_profile(&request_for("bug-fix", Some("critical")));
+    let defaults = AssignmentFilters::default();
+    let thermos_allowed = allowed_models(thermos, "high", &defaults);
+    for model in ["claude-opus-5-5", "grok-4.7", "gemini-4-neon", "claude-sonnet-5-5"] {
+        assert!(thermos_allowed.contains(&model), "{model}");
+    }
+    let opted_out = AssignmentFilters { require_independent_review: Some(false), ..AssignmentFilters::default() };
+    assert_eq!(allowed_models(thermos, "high", &opted_out), vec!["claude-opus-5-5"]);
+    let independent = AssignmentFilters { require_independent_review: Some(true), ..AssignmentFilters::default() };
+    assert_eq!(allowed_models(bug_fix, "critical", &independent), vec!["claude-opus-5-5"]);
+    let normal_allowed = allowed_models(bug_fix, "normal", &defaults);
+    for model in ["claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-carbon", "grok-4.7"] {
+        assert!(normal_allowed.contains(&model), "{model}");
+    }
+}
+
+fn rule_scenarios() -> Vec<(&'static str, Value)> {
+    vec![
+        ("all_surge", all_surge()),
+        ("claude_unmetered_gemini_surge", overview(vec![("claude", observe_only()), ("antigravity-gemini", surge())])),
+        (
+            "claude_pools_cooling",
+            overview(vec![
+                ("claude", cooldown(900.0)),
+                ("antigravity-3p", cooldown(600.0)),
+                ("antigravity-gemini", surge()),
+                ("cursor-grok", surge()),
+            ]),
+        ),
+        ("non_claude_only", overview(vec![("antigravity-gemini", surge()), ("cursor-grok", surge())])),
+        ("grok_only", overview(vec![("cursor-grok", surge())])),
+        (
+            "claude_conserve",
+            overview(vec![
+                ("claude", conserve()),
+                ("antigravity-3p", surge()),
+                ("antigravity-gemini", burn()),
+                ("cursor-grok", surge()),
+            ]),
+        ),
+    ]
+}
+
+fn every_registered_model() -> Vec<&'static str> {
+    let mut registered: Vec<&'static str> = Vec::new();
+    for registration in &POOL_REGISTRY {
+        for model in registration.models {
+            if !registered.contains(model) {
+                registered.push(model);
+            }
+        }
+    }
+    registered
+}
+
+#[test]
+fn quality_work_never_dispatches_a_model_outside_the_allowed_set_for_any_role_and_input() {
+    let registered = every_registered_model();
+    let mut availability: Vec<Option<Vec<String>>> = vec![None];
+    availability.extend(registered.iter().map(|model| Some(only_models(&[model]))));
+    availability.push(Some(registered.iter().map(|model| model.to_string()).collect()));
+    let mut dispatched = 0;
+    for profile in &ROLE_PROFILES {
+        for importance in ["high", "critical"] {
+            for (scenario, scenario_overview) in rule_scenarios() {
+                for author_family in [None, Some("claude"), Some("gemini"), Some("grok")] {
+                    for available in &availability {
+                        let filters = AssignmentFilters {
+                            author_family,
+                            available_models: available.as_deref(),
+                            require_independent_review: None,
+                        };
+                        let request = request_for(profile.role, Some(importance));
+                        let evaluated = evaluate_route(&scenario_overview, &request, &filters, NOW).unwrap();
+                        assert_eq!(evaluated.importance, resolve_route_importance(&request));
+                        let allowed = allowed_models(profile, importance, &filters);
+                        let context = format!("{} {importance} {scenario} {author_family:?} {available:?}", profile.role);
+                        if let Decision::Dispatch { target, fallback, reason } = &evaluated.assignment.decision {
+                            dispatched += 1;
+                            assert_ne!(reason.code(), "model_substituted", "{context}");
+                            for chosen in std::iter::once(target).chain(fallback.iter()) {
+                                assert!(allowed.contains(&chosen.model), "{} outside allowed: {context}", chosen.model);
+                                assert!(
+                                    chosen.registration.models.contains(&chosen.model),
+                                    "{} not registered in {}: {context}",
+                                    chosen.model,
+                                    chosen.registration.pool_id
+                                );
+                                if let Some(only) = available {
+                                    assert!(only.iter().any(|model| model == chosen.model), "{context}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(dispatched > 500, "{dispatched}");
 }

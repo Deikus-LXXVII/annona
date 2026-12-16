@@ -204,7 +204,10 @@ fn mcp_forwards_role_and_importance_over_the_daemon_socket() {
     assert_eq!(critical["role"], "perf-issue");
     assert_eq!(critical["importance"], "critical");
     assert_eq!(critical["recommended"]["pool_id"], "claude");
-    assert_eq!(critical["offload_suppressed"], true);
+    assert!(critical.get("offload_suppressed").is_none());
+    let reviewer = call(&context, "annona_route", json!({"role": "thermos", "importance": "critical"}));
+    assert_eq!(reviewer["recommended"]["pool_id"], "claude");
+    assert_eq!(reviewer["offload_suppressed"], true);
     let routine = call(&context, "annona_route", json!({"task_kind": "code"}));
     assert_eq!(routine["recommended"]["pool_id"], "antigravity-gemini");
     let verbose = call(&context, "annona_route", json!({"role": "thermos", "verbose": true}));

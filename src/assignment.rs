@@ -9,8 +9,8 @@ use crate::collectors::{CLAUDE_MODELS, GEMINI_MODELS, THIRD_PARTY_MODELS};
 use crate::error::{Error, Result};
 use crate::pacing::{
     compute_swarm_split, compute_swarm_split_for, recommend_route_restricted,
-    recommend_route_with_blocked_pools, resolve_route_importance, resolve_route_profile, RoleProfile,
-    RouteRequest,
+    recommend_route_with_blocked_pools, resolve_route_importance, resolve_route_profile, role_profile,
+    RoleProfile, RouteRequest,
 };
 use crate::store::{RouteDecisionRecord, Store};
 use crate::util::{finite_float, now_ts, round_to};
@@ -354,12 +354,15 @@ fn requires_independent_review(profile: &RoleProfile, filters: &AssignmentFilter
         .unwrap_or(profile.task_kind == "review")
 }
 
-fn dispatchable_models(fit: &RoleFit, allow_substitution: bool) -> Vec<&'static str> {
-    let mut models = fit.carried.clone();
-    if allow_substitution {
-        let registration = fit.registration;
-        for model in std::iter::once(registration.default_model).chain(registration.models.iter().copied()) {
-            if !models.contains(&model) {
+fn is_quality_importance(importance: &str) -> bool {
+    matches!(importance, "high" | "critical")
+}
+
+fn registered_models() -> Vec<&'static str> {
+    let mut models: Vec<&'static str> = Vec::new();
+    for registration in &POOL_REGISTRY {
+        for model in registration.models {
+            if !models.contains(model) {
                 models.push(model);
             }
         }
@@ -367,7 +370,39 @@ fn dispatchable_models(fit: &RoleFit, allow_substitution: bool) -> Vec<&'static 
     models
 }
 
-fn resolve_eligibility(profile: &RoleProfile, filters: &AssignmentFilters, quality_priority: bool) -> Eligibility {
+pub fn allowed_models(profile: &RoleProfile, importance: &str, filters: &AssignmentFilters) -> Vec<&'static str> {
+    if !is_quality_importance(importance) {
+        return registered_models();
+    }
+    let mut models = profile.recommended_models.to_vec();
+    if profile.task_kind == "review" && requires_independent_review(profile, filters) {
+        for model in role_profile("review").map_or(&[][..], |review| review.recommended_models) {
+            if !models.contains(model) {
+                models.push(model);
+            }
+        }
+    }
+    models
+}
+
+fn models_dispatchable_in_pool(fit: &RoleFit, allowed: &[&'static str]) -> Vec<&'static str> {
+    let registration = fit.registration;
+    let mut models: Vec<&'static str> = Vec::new();
+    for model in fit
+        .carried
+        .iter()
+        .copied()
+        .chain(std::iter::once(registration.default_model))
+        .chain(registration.models.iter().copied())
+    {
+        if allowed.contains(&model) && !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    models
+}
+
+fn resolve_eligibility(profile: &RoleProfile, importance: &str, filters: &AssignmentFilters) -> Eligibility {
     let excluded_family = filters
         .author_family
         .filter(|_| requires_independent_review(profile, filters))
@@ -375,6 +410,8 @@ fn resolve_eligibility(profile: &RoleProfile, filters: &AssignmentFilters, quali
     let available: Option<HashSet<&str>> = filters
         .available_models
         .map(|models| models.iter().map(|model| model.trim()).collect());
+    let quality_priority = is_quality_importance(importance);
+    let allowed = allowed_models(profile, importance, filters);
 
     let primary_family = profile
         .recommended_models
@@ -400,31 +437,24 @@ fn resolve_eligibility(profile: &RoleProfile, filters: &AssignmentFilters, quali
     if independent.is_empty() {
         return Eligibility { pools: Vec::new(), shortfall: UnavailableReason::IndependentReviewExcludesAll };
     }
-    let mut pools: Vec<EligiblePool> = Vec::new();
-    let mut best_fit_pool_lost_its_model = false;
-    for fit in independent {
-        let keeps_role_tier = quality_priority && !fit.carried.is_empty();
-        let model = dispatchable_models(&fit, !keeps_role_tier)
-            .into_iter()
-            .find(|model| available.as_ref().is_none_or(|set| set.contains(model)));
-        match model {
-            Some(model) => pools.push(EligiblePool {
+    let pools: Vec<EligiblePool> = independent
+        .into_iter()
+        .filter_map(|fit| {
+            let model = models_dispatchable_in_pool(&fit, &allowed)
+                .into_iter()
+                .find(|model| available.as_ref().is_none_or(|set| set.contains(model)))?;
+            Some(EligiblePool {
                 target: Target { registration: fit.registration, model },
-                substituted: fit.carried.first() != Some(&model),
-            }),
-            None if profile.best_fit_pools.contains(&fit.registration.pool_id) => {
-                best_fit_pool_lost_its_model = true;
-            }
-            None => {}
-        }
-    }
-    let best_fit_pool_remains = pools
-        .iter()
-        .any(|pool| profile.best_fit_pools.contains(&pool.target.registration.pool_id));
-    if quality_priority && best_fit_pool_lost_its_model && !best_fit_pool_remains {
-        return Eligibility { pools: Vec::new(), shortfall: UnavailableReason::PrimaryModelUnavailable };
-    }
-    Eligibility { pools, shortfall: UnavailableReason::AvailableModelsExcludeAll }
+                substituted: !quality_priority && fit.carried.first() != Some(&model),
+            })
+        })
+        .collect();
+    let shortfall = if quality_priority {
+        UnavailableReason::PrimaryModelUnavailable
+    } else {
+        UnavailableReason::AvailableModelsExcludeAll
+    };
+    Eligibility { pools, shortfall }
 }
 
 fn candidate_flag(candidate: &Value, key: &str) -> bool {
@@ -586,8 +616,7 @@ pub fn evaluate_route(
     let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
     let profile = resolve_route_profile(request);
     let importance = resolve_route_importance(request);
-    let quality_priority = matches!(importance, "high" | "critical");
-    let eligibility = resolve_eligibility(profile, filters, quality_priority);
+    let eligibility = resolve_eligibility(profile, importance, filters);
     let eligible_ids = eligibility.pool_ids();
 
     let mut route = recommend_route_restricted(pools, request, Some(&eligible_ids));
@@ -675,14 +704,14 @@ mod tests {
             require_independent_review: Some(true),
             ..AssignmentFilters::default()
         };
-        let eligibility = resolve_eligibility(&CLAUDE_ONLY_PROFILE, &filters, false);
+        let eligibility = resolve_eligibility(&CLAUDE_ONLY_PROFILE, "normal", &filters);
         assert!(eligibility.pools.is_empty());
         assert_eq!(eligibility.shortfall, UnavailableReason::IndependentReviewExcludesAll);
     }
 
     #[test]
     fn role_without_any_pool_carrying_its_model_reports_its_own_reason() {
-        let eligibility = resolve_eligibility(&THIRD_PARTY_ONLY_FABLE_PROFILE, &AssignmentFilters::default(), false);
+        let eligibility = resolve_eligibility(&THIRD_PARTY_ONLY_FABLE_PROFILE, "normal", &AssignmentFilters::default());
         assert!(eligibility.pools.is_empty());
         assert_eq!(eligibility.shortfall, UnavailableReason::NoPoolCarriesRoleModel);
     }
@@ -690,7 +719,7 @@ mod tests {
     #[test]
     fn every_role_has_an_eligible_pool_without_filters() {
         for profile in &ROLE_PROFILES {
-            let eligibility = resolve_eligibility(profile, &AssignmentFilters::default(), false);
+            let eligibility = resolve_eligibility(profile, "normal", &AssignmentFilters::default());
             assert!(!eligibility.pools.is_empty(), "{}", profile.role);
         }
     }

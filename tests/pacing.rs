@@ -710,6 +710,21 @@ fn both_claude_pools_in_cooldown_hold_instead_of_downgrading() {
 }
 
 #[test]
+fn quality_hold_guidance_says_recovery_is_unknown_instead_of_zero_seconds() {
+    let unknown_reset = json!({"mode": "COOLDOWN", "operating_mode": "ECONOMY", "can_dispatch": false, "wait_seconds": 0});
+    let pools = four_pools(&unknown_reset, &unknown_reset, &surge(), &surge());
+    let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some("critical")));
+    assert_eq!(route["quality_hold"], true);
+    let guidance = route["routing_guidance"].as_str().unwrap();
+    assert!(guidance.contains("recovery time unknown"), "{guidance}");
+    assert!(!guidance.contains("0s"), "{guidance}");
+
+    let known = four_pools(&cooldown(900.0), &cooldown(1200.0), &surge(), &surge());
+    let route = recommend_route(&known, &request("code", Some("bug-fix"), Some("critical")));
+    assert!(route["routing_guidance"].as_str().unwrap().contains("900s until recovery"));
+}
+
+#[test]
 fn hold_breaks_wait_ties_by_preference_order() {
     let pools = four_pools(&cooldown(1500.0), &cooldown(1500.0), &surge(), &surge());
     let route = recommend_route(&pools, &request("code", Some("bug-fix"), None));

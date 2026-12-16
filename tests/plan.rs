@@ -775,3 +775,31 @@ fn mcp_validates_the_plan_before_collecting_an_overview() {
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("unsupported role"), "{text}");
 }
+
+#[test]
+fn plan_never_reserves_a_model_outside_the_roles_allowed_set() {
+    let (_directory, store) = open_store();
+    let request = PlanRequest::from_value(&json!({
+        "tasks": [
+            {"key": "review", "role": "thermos", "author_family": "claude"},
+            {"key": "fix", "role": "bug-fix", "importance": "critical"},
+            {"key": "fan-out", "role": "swarm", "importance": "high"},
+            {"key": "routine", "role": "swarm", "importance": "normal"},
+        ],
+        "available_models": ["gemini-4-hydrogen", "grok-4.7"],
+    }))
+    .unwrap();
+    let result = plan(&store, &all_surge(), &request, NOW);
+    let entries = result["plan"].as_array().unwrap();
+    assert_eq!(decisions(&result), ["start_now", "queue", "queue", "start_now"]);
+    let reviewer = store.find_reservation(&route_id(&entries[0])).unwrap().expect("reviewer reservation");
+    assert_eq!(reviewer.model, "grok-4.7");
+    assert_eq!(entries[0]["assignment"]["fallback"], Value::Null);
+    for denied in [&entries[1], &entries[2]] {
+        assert_eq!(denied["reason"], "assignment_unavailable");
+        assert_eq!(denied["assignment"]["reason"], "primary_model_unavailable");
+        assert!(store.find_reservation(&route_id(denied)).unwrap().is_none());
+    }
+    let routine = store.find_reservation(&route_id(&entries[3])).unwrap().expect("routine reservation");
+    assert_eq!(routine.model, "gemini-4-hydrogen");
+}
