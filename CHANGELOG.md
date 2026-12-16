@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- New MCP tools `annona_plan` and `annona_reserve`, with `POST /api/plan` and `POST /api/reserve`. `annona_plan` routes a batch of tasks and answers `start_now`, `queue`, or `combine` per task. Each `start_now` creates a 30-minute reservation keyed by the assignment `route_id`, so agents that run at once share pool concurrency limits (`antigravity-gemini` 3, other pools their mode `max_subagents`) and run one `heavy_build` per host. `annona_reserve` confirms, heartbeats, or releases a reservation; repeating `confirm` or `release` is safe. Expired reservations are swept on every plan, reserve, and route call.
+- New `reservations` table. Plans run in one `BEGIN IMMEDIATE` transaction on the shared SQLite file and also work when the daemon is down.
+- The MCP server now lists 7 tools.
 - `annona_route`, `GET /api/route`, and `annona route` now return an `assignment` object that an orchestrator can dispatch as-is: `route_id`, `decision` (`dispatch`, `wait`, `unavailable`), `target` (`pool_id`, `driver_kind`, `provider_instance_id`, `model`, `options`), `skill`, `fallback`, `reason`, `wait_seconds`, `snapshot_age_sec`, and `stale`.
 - New optional inputs: `author_family`, `available_models`, and `require_independent_review` (defaults to `true` for the `review` role). Independent review drops every pool whose model family matches the author, so a Claude author never gets a Claude or `antigravity-3p` Claude model as reviewer.
 - A static pool registry maps each pool to its T3 Code driver, provider instance, dispatchable models, and effort option. A pool of the same model family as the role's primary model must carry a recommended model: `antigravity-3p` no longer serves Fable roles. Other pools serve through their default model with reason `model_substituted`.

@@ -50,6 +50,8 @@ annona serve
 - `GET /api/route?task_kind=code&role=bug-fix&importance=high&urgency=normal` — quality-first provider/pool recommendation (`role` and `importance` are optional; unknown values return `400`)
 - `GET /api/history?pool_id=claude&hours=168` — historical weekly burn trajectory
 - `GET /metrics` — Prometheus exposition format
+- `POST /api/plan` — plan a batch of tasks and reserve slots (see Plans and reservations)
+- `POST /api/reserve` — `{"action":"confirm|heartbeat|release","assignment_id":"rt_..."}`; unknown id returns `404`, a reservation that is released or expired returns `409`
 - `POST /api/probe` — cooldown-protected live refresh (`{"provider":"all"}`)
 - `POST /api/anchor` — set manual anchor (`{"pool_id":"cursor-grok","used_pct":40,"resets_at":"2026-12-14T08:00:00Z"}`)
 
@@ -84,9 +86,31 @@ Non-loopback binds refuse to start without `ANNONA_TOKEN` (unless `ANNONA_ALLOW_
 - **`assignment`.** Every route returns a ready-to-dispatch `assignment`: `route_id` (`rt_` plus 26 lowercase time-sortable characters), `decision` (`dispatch`, `wait`, `unavailable`), `target` (`pool_id`, `driver_kind`, `provider_instance_id`, `model`, `options`), `skill`, `fallback` (same shape as `target`), `reason`, `wait_seconds`, `snapshot_age_sec`, and `stale` (older than 10 minutes, or a quota reset passed since the snapshot). Optional inputs: `author_family`, `available_models`, and `require_independent_review` (default `true` for every role with `task_kind` `review`: `review`, `thermos`, `interrogate`). `author_family` accepts `claude`, `gemini`, `grok`, `gpt`, vendor names (`anthropic`, `google`, `xai`, `openai`, `codex`), a model id, or an unambiguous driver kind or provider id; any other value is rejected (MCP error, HTTP 400, CLI error). Independent review drops every pool whose family equals `author_family`. `available_models` limits targets to models the caller can dispatch: role-recommended models come first, then other models the pool registers (`reason: model_substituted`). `high` and `critical` work never substitutes a model outside the role's recommendation in the primary family and returns `unavailable` with `primary_model_unavailable` instead. When every eligible pool is blocked, the decision is `wait` with the shortest positive `wait_seconds` (`all_pools_blocked`); an unknown recovery time waits 300 s (`reset_unknown`). `unavailable` means no pool is eligible or observed. Each decision is stored in the `route_decisions` table for 35 days.
 - **`swarm_split`.** When two or more pools are in `BURN` and can dispatch, `annona_status` (`summary.swarm_split`) and `annona_route` return an advisory map `pool_id -> weight_pct`, proportional to `(100 - five_hour_used_pct) * max(1, gap_pct)`, so an orchestrator can spread a large swarm across pools.
 
+## Plans and reservations
+
+Several agents that run at once must not exceed a provider's concurrency limit or start heavy builds on one host together. `annona_plan` routes a batch of tasks and hands out short-lived reservations. All callers share one ledger in SQLite, so a second agent sees the slots the first agent took.
+
+```json
+{"tasks": [{"key": "build-x", "role": "feature", "resource_class": "heavy_build", "host": "usa-vps"},
+           {"key": "review-x", "role": "review", "author_family": "claude"}],
+ "available_models": ["claude-sonnet-5-5", "gemini-4-neon", "grok-4.7"]}
+```
+
+Task fields: `key` (required, unique in the batch), `role`, `importance`, `task_kind`, `author_family`, `resource_class` (`subagent` default, or `heavy_build`), `host` (default `local`). The answer holds `plan` (one entry per task), `active_counts` (planned plus active reservations per pool), `limits` (per pool, `null` = no cap), and `heavy_builds`.
+
+Each plan entry has `key`, `decision`, `reason`, and `assignment` (the same object as `annona_route`, with `route_id`):
+
+- `start_now` — a slot is reserved. `reservation_expires_at` says when it lapses. `assignment.route_id` is the reservation id.
+- `combine` — the pool is full and the task is routine (`importance` `normal`, `subagent`). `combine_with` names the earlier task in the batch with the same role and pool that should absorb it. No slot is reserved.
+- `queue` — no slot now. `reason` is `pool_limit`, `host_heavy_build_limit`, `assignment_wait`, or `assignment_unavailable`. Plan again later.
+
+Limits: `antigravity-gemini` allows 3 at once (the Neon rule). Every other pool allows its mode `max_subagents` (`null` in `BURN` and `STANDARD`). A pool with both takes the smaller. A `heavy_build` task also counts against its pool, and a host runs one `heavy_build` at a time.
+
+`annona_reserve` (`action`, `assignment_id`) moves a reservation through `planned -> active -> released`. `confirm` activates it, `heartbeat` extends the lease, `release` frees the slot. A reservation lasts 30 minutes from its last confirm or heartbeat; after that it is `expired`, frees its slot, and can no longer be confirmed or extended. Repeating `confirm` or `release` returns the same state. Expired reservations are swept on every plan, reserve, and route call, so no background timer runs. Both tools work directly on the database when the daemon is offline, and each plan runs in one `BEGIN IMMEDIATE` transaction so two agents cannot take the last slot.
+
 ## Local Unix socket
 
-`annona-daemon` also listens on `$ANNONA_DATA_DIR/daemon.sock` (default `~/.local/share/annona/daemon.sock`, mode `0600`, stale socket replaced on start, removed on shutdown). The socket needs no bearer token because only the owning user can open it. `annona-mcp` uses the socket for `annona_status`, `annona_route`, and `annona_history`, so it does not open SQLite in every MCP process, and it falls back to direct SQLite access when the daemon is offline. `annona_probe` and `annona_anchor` always run directly.
+`annona-daemon` also listens on `$ANNONA_DATA_DIR/daemon.sock` (default `~/.local/share/annona/daemon.sock`, mode `0600`, stale socket replaced on start, removed on shutdown). The socket needs no bearer token because only the owning user can open it. `annona-mcp` uses the socket for `annona_status`, `annona_route`, `annona_plan`, `annona_reserve`, and `annona_history`, so it does not open SQLite in every MCP process, and it falls back to direct SQLite access when the daemon is offline. `annona_probe` and `annona_anchor` always run directly.
 
 ## Development
 
@@ -104,4 +128,4 @@ The SQLite state lives in `~/.local/share/annona/state.sqlite` (`ANNONA_DATA_DIR
 annona setup-mcp --client generic   # or --client claude | --client codex
 ```
 
-Exposes 5 strict-schema MCP tools (`additionalProperties: false`): `annona_status`, `annona_route`, `annona_history`, `annona_anchor`, `annona_probe`.
+Exposes 7 strict-schema MCP tools (`additionalProperties: false`): `annona_status`, `annona_route`, `annona_plan`, `annona_reserve`, `annona_history`, `annona_anchor`, `annona_probe`.
