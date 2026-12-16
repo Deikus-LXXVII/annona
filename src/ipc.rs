@@ -74,7 +74,12 @@ fn request_json(
     if !sent && raw.is_empty() {
         return Ok(None);
     }
-    read?;
+    match read {
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        other => {
+            other?;
+        }
+    }
     parse_response(&raw).map(Some)
 }
 
