@@ -19,6 +19,8 @@ use crate::mcp::{compact_overview, compact_route};
 use crate::metrics::render_prometheus_metrics;
 use crate::assignment::{route_with_assignment, AssignmentFilters};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES};
+use crate::plan::{run_plan, run_reserve};
+use crate::reservation::{CONFLICT_KIND, NOT_FOUND_KIND};
 use crate::store::Store;
 use crate::util::{
     display_or, finite, now_ts, parse_iso_timestamp, round_to, scrub_text, truncate_chars,
@@ -244,6 +246,7 @@ fn reason_phrase(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         414 => "URI Too Long",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
@@ -756,6 +759,31 @@ fn handle_anchor(context: &ServerContext, body: &Value, compact: bool) -> Reply<
     })
 }
 
+fn reservation_error(error: Error) -> Response {
+    let message = scrub_text(&error.message);
+    match error.kind {
+        "ValueError" => error_response(400, &message),
+        NOT_FOUND_KIND => error_response(404, &message),
+        CONFLICT_KIND => error_response(409, &message),
+        _ => internal_error(error),
+    }
+}
+
+fn handle_plan(context: &ServerContext, body: &Value) -> Reply<Response> {
+    let overview = latest_or_poll(context)?;
+    match run_plan(&context.store, &overview, body, now_ts()) {
+        Ok(plan) => Ok(json_response(200, &plan)),
+        Err(error) => Ok(reservation_error(error)),
+    }
+}
+
+fn handle_reserve(context: &ServerContext, body: &Value) -> Reply<Response> {
+    match run_reserve(&context.store, body, now_ts()) {
+        Ok(reservation) => Ok(json_response(200, &reservation)),
+        Err(error) => Ok(reservation_error(error)),
+    }
+}
+
 fn handle_post<R: Read>(context: &ServerContext, request: &mut Request<R>) -> Reply<Response> {
     if let Some(denied) = check_auth(context, request) {
         return Ok(denied);
@@ -772,6 +800,8 @@ fn handle_post<R: Read>(context: &ServerContext, request: &mut Request<R>) -> Re
     match request.path.as_str() {
         "/api/probe" => handle_probe(context, &body, compact),
         "/api/anchor" => handle_anchor(context, &body, compact),
+        "/api/plan" => handle_plan(context, &body),
+        "/api/reserve" => handle_reserve(context, &body),
         _ => Ok(error_response(404, "not found")),
     }
 }

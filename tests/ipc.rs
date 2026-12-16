@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use annona::daemon::{bind_unix_socket, serve_unix};
 use annona::ipc::{encode_query_component, get_json};
 use annona::mcp::{handle_request, McpContext};
+use annona::store::Store;
 use serde_json::{json, Value};
 use support::{fake_collector, scenario_collector, start_server, test_config, TestServer};
 
@@ -248,4 +249,25 @@ fn mcp_forwards_assignment_filters_over_the_daemon_socket() {
     assert_ne!(independent["assignment"]["target"]["pool_id"], "antigravity-3p");
     let implicit = call(&context, "annona_route", json!({"role": "feature", "author_family": "claude"}));
     assert_eq!(implicit["assignment"]["target"]["pool_id"], "claude");
+}
+
+#[test]
+fn mcp_plan_and_reserve_go_through_the_daemon_socket_and_share_one_ledger() {
+    let directory = tempfile::tempdir().unwrap();
+    let failing: Arc<annona::collectors::CollectorFn> =
+        Arc::new(|_config, _store, _probe| Err(annona::error::Error::runtime("direct collector must not run")));
+    let config = test_config(directory.path());
+    let _server = start_socket_server_with(directory.path(), "", scenario_collector(["surge", "surge", "surge", "surge"]));
+    let context = McpContext::new(config.clone()).with_collector(failing);
+    let planned = call(
+        &context,
+        "annona_plan",
+        json!({"tasks": [{"key": "a", "role": "research", "importance": "high"}], "available_models": ["gemini-4-neon"]}),
+    );
+    assert_eq!(planned["plan"][0]["decision"], "start_now");
+    let id = planned["plan"][0]["assignment"]["route_id"].as_str().unwrap().to_string();
+    let confirmed = call(&context, "annona_reserve", json!({"action": "confirm", "assignment_id": id}));
+    assert_eq!(confirmed["state"], "active");
+    let direct = Store::open(&config.db_path()).unwrap();
+    assert_eq!(direct.find_reservation(&id).unwrap().unwrap().state.code(), "active");
 }

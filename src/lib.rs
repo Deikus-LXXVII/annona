@@ -5,7 +5,9 @@ pub mod error;
 pub mod httpclient;
 pub mod ipc;
 pub mod pacing;
+pub mod plan;
 pub mod process;
+pub mod reservation;
 pub mod store;
 pub mod util;
 

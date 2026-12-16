@@ -63,6 +63,22 @@ create table if not exists route_decisions(
     reason text not null
 );
 create index if not exists idx_route_decisions_ts on route_decisions(ts desc);
+
+create table if not exists reservations(
+    assignment_id text primary key,
+    pool_id text not null,
+    model text not null,
+    role text not null,
+    host text not null,
+    resource_class text not null,
+    owner_task_id text,
+    state text not null,
+    created_at real not null,
+    expires_at real not null,
+    heartbeat_at real not null
+);
+create index if not exists idx_reservations_state_pool on reservations(state, pool_id);
+create index if not exists idx_reservations_state_host on reservations(state, host, resource_class);
 ";
 
 const FIVE_HOUR_MIN_SPAN_SECONDS: f64 = 300.0;
@@ -202,7 +218,7 @@ impl Store {
         self.connection.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn immediate<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn immediate<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let connection = self.lock();
         connection.execute_batch("begin immediate")?;
         match work(&connection) {
@@ -276,30 +292,32 @@ impl Store {
         })
     }
 
-    pub fn record_route_decision(&self, record: &RouteDecisionRecord) -> Result<()> {
+    pub(crate) fn insert_route_decision(connection: &Connection, record: &RouteDecisionRecord) -> Result<()> {
         let cutoff = record.ts - RETENTION_SECONDS;
-        self.immediate(|connection| {
-            connection.execute(
-                "insert into route_decisions(
-                     route_id, ts, role, task_kind, importance, decision,
-                     pool_id, model, author_family, reason
-                 ) values(?,?,?,?,?,?,?,?,?,?)",
-                params![
-                    record.route_id,
-                    record.ts,
-                    record.role,
-                    record.task_kind,
-                    record.importance,
-                    record.decision,
-                    record.pool_id,
-                    record.model,
-                    record.author_family,
-                    record.reason,
-                ],
-            )?;
-            connection.execute("delete from route_decisions where ts < ?", params![cutoff])?;
-            Ok(())
-        })
+        connection.execute(
+            "insert into route_decisions(
+                 route_id, ts, role, task_kind, importance, decision,
+                 pool_id, model, author_family, reason
+             ) values(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                record.route_id,
+                record.ts,
+                record.role,
+                record.task_kind,
+                record.importance,
+                record.decision,
+                record.pool_id,
+                record.model,
+                record.author_family,
+                record.reason,
+            ],
+        )?;
+        connection.execute("delete from route_decisions where ts < ?", params![cutoff])?;
+        Ok(())
+    }
+
+    pub fn record_route_decision(&self, record: &RouteDecisionRecord) -> Result<()> {
+        self.immediate(|connection| Self::insert_route_decision(connection, record))
     }
 
     pub fn load_route_decision(&self, route_id: &str) -> Result<Option<Value>> {

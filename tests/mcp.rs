@@ -70,7 +70,7 @@ fn initialize_ping_and_list() {
 
     let listed = handle_request(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}), &context).unwrap();
     let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["annona_status", "annona_route", "annona_history", "annona_anchor", "annona_probe"]);
+    assert_eq!(names, ["annona_status", "annona_route", "annona_plan", "annona_reserve", "annona_history", "annona_anchor", "annona_probe"]);
     for tool in tools().as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{}", tool["name"]);
     }
@@ -218,7 +218,7 @@ fn stdio_server_speaks_json_lines_through_the_symlink_name() {
         serde_json::from_str(&response).unwrap()
     };
     let listed = exchange(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
     let status = exchange(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"annona_status","arguments":{"refresh":true}}}"#);
     let compact: Value = serde_json::from_str(status["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(compact["summary"]["total_pools"], 4);

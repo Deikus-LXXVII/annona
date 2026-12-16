@@ -547,22 +547,39 @@ fn declared_author_family(filters: &AssignmentFilters) -> Result<Option<ModelFam
     })
 }
 
-pub fn route_with_assignment(
-    store: &Store,
-    overview: &Value,
-    request: &RouteRequest,
-    filters: &AssignmentFilters,
-) -> Result<Value> {
-    route_with_assignment_at(store, overview, request, filters, now_ts())
+pub struct EvaluatedRoute {
+    pub route: Value,
+    pub assignment: Assignment,
+    pub role: &'static str,
+    pub task_kind: &'static str,
+    pub importance: &'static str,
+    pub author_family: Option<&'static str>,
 }
 
-pub fn route_with_assignment_at(
-    store: &Store,
+impl EvaluatedRoute {
+    pub fn decision_record(&self, ts: f64) -> RouteDecisionRecord<'_> {
+        let target = self.assignment.decision.target();
+        RouteDecisionRecord {
+            route_id: &self.assignment.route_id,
+            ts,
+            role: self.role,
+            task_kind: self.task_kind,
+            importance: self.importance,
+            decision: self.assignment.decision.code(),
+            pool_id: target.map(|target| target.registration.pool_id),
+            model: target.map(|target| target.model),
+            author_family: self.author_family,
+            reason: self.assignment.decision.reason_code(),
+        }
+    }
+}
+
+pub fn evaluate_route(
     overview: &Value,
     request: &RouteRequest,
     filters: &AssignmentFilters,
     now: f64,
-) -> Result<Value> {
+) -> Result<EvaluatedRoute> {
     let author_family = declared_author_family(filters)?;
     let no_pools = Vec::new();
     let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
@@ -584,26 +601,41 @@ pub fn route_with_assignment_at(
         stale,
     };
 
-    let target = assignment.decision.target();
-    store.record_route_decision(&RouteDecisionRecord {
-        route_id: &assignment.route_id,
-        ts: now,
-        role: profile.role,
-        task_kind: profile.task_kind,
-        importance,
-        decision: assignment.decision.code(),
-        pool_id: target.map(|target| target.registration.pool_id),
-        model: target.map(|target| target.model),
-        author_family: author_family.map(ModelFamily::name),
-        reason: assignment.decision.reason_code(),
-    })?;
-
     if let Some(object) = route.as_object_mut() {
         object.insert("swarm_split".to_string(), compute_swarm_split_for(pools, Some(&eligible_ids)));
         object.insert("swarm_split_global".to_string(), compute_swarm_split(pools));
         object.insert("assignment".to_string(), assignment.to_value());
     }
-    Ok(route)
+    Ok(EvaluatedRoute {
+        route,
+        assignment,
+        role: profile.role,
+        task_kind: profile.task_kind,
+        importance,
+        author_family: author_family.map(ModelFamily::name),
+    })
+}
+
+pub fn route_with_assignment(
+    store: &Store,
+    overview: &Value,
+    request: &RouteRequest,
+    filters: &AssignmentFilters,
+) -> Result<Value> {
+    route_with_assignment_at(store, overview, request, filters, now_ts())
+}
+
+pub fn route_with_assignment_at(
+    store: &Store,
+    overview: &Value,
+    request: &RouteRequest,
+    filters: &AssignmentFilters,
+    now: f64,
+) -> Result<Value> {
+    let evaluated = evaluate_route(overview, request, filters, now)?;
+    store.expire_stale_reservations(now)?;
+    store.record_route_decision(&evaluated.decision_record(now))?;
+    Ok(evaluated.route)
 }
 
 #[cfg(test)]

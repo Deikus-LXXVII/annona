@@ -9,6 +9,8 @@ use crate::error::{Error, Result};
 use crate::ipc;
 use crate::assignment::{route_with_assignment, AssignmentFilters};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
+use crate::plan::{run_plan, run_reserve, MAX_PLAN_TASKS};
+use crate::reservation::DEFAULT_HOST;
 use crate::store::Store;
 use crate::util::{
     display_value, finite, now_ts, parse_iso_timestamp, scrub_text, truncate_chars, truthy,
@@ -84,6 +86,50 @@ pub fn tools() -> &'static Value {
                         "refresh": {"type": "boolean", "default": false},
                         "verbose": {"type": "boolean", "default": false}
                     },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "annona_plan",
+                "description": "Plan a batch of tasks so parallel agents never exceed pool concurrency limits or stack heavy builds on one host. Routes each task like annona_route, then answers start_now (a 30-minute reservation is created, keyed by assignment.route_id), queue, or combine (merge a routine task into the earlier same-role, same-pool task named in combine_with). Counts reservations of every caller. Limits: antigravity-gemini 3, other pools their mode max_subagents (null = no cap), one heavy_build per host. Confirm each started task with annona_reserve.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_PLAN_TASKS,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": {"type": "string", "minLength": 1},
+                                    "role": {"type": "string", "enum": PSTACK_ROLES},
+                                    "importance": {"type": "string", "enum": IMPORTANCE_LEVELS},
+                                    "task_kind": {"type": "string", "enum": TASK_KINDS},
+                                    "author_family": {"type": "string"},
+                                    "resource_class": {"type": "string", "enum": ["subagent", "heavy_build"], "default": "subagent"},
+                                    "host": {"type": "string", "default": DEFAULT_HOST}
+                                },
+                                "required": ["key"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "available_models": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["tasks"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "annona_reserve",
+                "description": "Manage a reservation made by annona_plan, addressed by assignment_id (the assignment.route_id). confirm: planned -> active when the task really starts. heartbeat: extend the 30-minute lease while the task runs. release: free the slot when the task ends. Repeating confirm or release returns the same state. An expired reservation (no heartbeat for 30 minutes) frees its slot and can no longer be confirmed or extended; plan again.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["confirm", "heartbeat", "release"]},
+                        "assignment_id": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["action", "assignment_id"],
                     "additionalProperties": false
                 }
             },
@@ -558,6 +604,11 @@ fn execute_tool(context: &McpContext, store: &Store, name: &str, arguments: &Map
             )?;
             Ok(if flag(arguments, "verbose") { route } else { compact_route(&route) })
         }
+        "annona_plan" => {
+            let overview = current_overview(context, store, false)?;
+            run_plan(store, &overview, &Value::Object(arguments.clone()), now_ts())
+        }
+        "annona_reserve" => run_reserve(store, &Value::Object(arguments.clone()), now_ts()),
         "annona_history" => {
             let pool_id = text_argument(arguments, "pool_id", "").trim().to_string();
             let hours = arguments.get("hours").and_then(Value::as_i64).unwrap_or(168);
@@ -617,6 +668,8 @@ fn daemon_tool(context: &McpContext, name: &str, arguments: &Map<String, Value>)
             target.push_str(compact_suffix);
             ipc::get_json(&socket, &target)
         }
+        "annona_plan" => ipc::post_json(&socket, "/api/plan", &Value::Object(arguments.clone())),
+        "annona_reserve" => ipc::post_json(&socket, "/api/reserve", &Value::Object(arguments.clone())),
         "annona_history" => {
             let hours = arguments.get("hours").and_then(Value::as_i64).unwrap_or(168);
             let target = format!(
