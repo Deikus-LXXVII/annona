@@ -521,3 +521,257 @@ fn daemon_endpoints_plan_and_reserve_with_clear_status_codes() {
     assert_eq!(request(server.address, "POST", "/api/plan", &headers, Some(&invalid)).status, 400);
     assert_eq!(request(server.address, "POST", "/api/plan", &[], Some(&body)).status, 401);
 }
+
+fn stored_state(store: &Store, assignment_id: &str) -> ReservationState {
+    store.find_reservation(assignment_id).unwrap().expect("reservation row").state
+}
+
+fn all_cooling_down() -> Value {
+    let cooling = evaluate_pool_pacing(&PacingInput {
+        used_pct: Some(40.0),
+        resets_at: Some(NOW + 12.0 * HOUR),
+        five_hour_used_pct: Some(95.0),
+        five_hour_resets_at: Some(NOW + 600.0),
+        now_ts: Some(NOW),
+        ..PacingInput::default()
+    });
+    let mut pools = vec![
+        pool_entry("claude", "claude", "claude-sonnet-5-5", &cooling),
+        pool_entry("antigravity-3p", "antigravity", "claude-opus-5-5", &cooling),
+        pool_entry("antigravity-gemini", "antigravity", "gemini-4-neon", &cooling),
+        pool_entry("cursor-grok", "cursor", "grok-4.7", &cooling),
+    ];
+    apply_cross_provider_offload(&mut pools);
+    json!({"version": annona::VERSION, "ts": NOW, "pools": pools})
+}
+
+fn heavy_build_on(key: &str, host: &str, importance: &str) -> Value {
+    json!({"key": key, "role": "research", "importance": importance, "resource_class": "heavy_build", "host": host})
+}
+
+#[test]
+fn rejected_confirm_on_an_expired_reservation_still_commits_the_expiry() {
+    let (_directory, store) = open_store();
+    let planned = plan(&store, &all_surge(), &gemini_request(vec![research_task("a", "high")]), NOW);
+    let id = route_id(&planned["plan"][0]);
+    let late = NOW + RESERVATION_TTL_SECONDS + 1.0;
+    let rejected = run_reserve(&store, &json!({"action": "confirm", "assignment_id": id}), late).unwrap_err();
+    assert_eq!(rejected.kind, CONFLICT_KIND);
+    assert_eq!(stored_state(&store, &id), ReservationState::Expired);
+}
+
+#[test]
+fn unknown_id_lookup_still_commits_the_expiry_sweep_of_other_reservations() {
+    let (_directory, store) = open_store();
+    let planned = plan(&store, &all_surge(), &gemini_request(vec![research_task("a", "high")]), NOW);
+    let id = route_id(&planned["plan"][0]);
+    let late = NOW + RESERVATION_TTL_SECONDS + 1.0;
+    let missing = run_reserve(&store, &json!({"action": "heartbeat", "assignment_id": "rt_missing"}), late).unwrap_err();
+    assert_eq!(missing.kind, NOT_FOUND_KIND);
+    assert_eq!(stored_state(&store, &id), ReservationState::Expired);
+}
+
+#[test]
+fn rejected_confirm_after_release_leaves_the_released_row_untouched() {
+    let (_directory, store) = open_store();
+    let planned = plan(&store, &all_surge(), &gemini_request(vec![research_task("a", "high")]), NOW);
+    let id = route_id(&planned["plan"][0]);
+    run_reserve(&store, &json!({"action": "release", "assignment_id": id}), NOW + 1.0).unwrap();
+    let before = store.find_reservation(&id).unwrap().unwrap();
+    let rejected = run_reserve(&store, &json!({"action": "confirm", "assignment_id": id}), NOW + 2.0).unwrap_err();
+    assert_eq!(rejected.kind, CONFLICT_KIND);
+    assert_eq!(store.find_reservation(&id).unwrap().unwrap(), before);
+}
+
+#[test]
+fn host_names_match_regardless_of_case_and_surrounding_spaces() {
+    let (_directory, store) = open_store();
+    let request = PlanRequest::from_value(&json!({"tasks": [
+        build_task("first", "usa-vps"),
+        build_task("second", " USA-VPS "),
+        build_task("third", "Usa-Vps"),
+    ]}))
+    .unwrap();
+    let result = plan(&store, &all_surge(), &request, NOW);
+    assert_eq!(decisions(&result), ["start_now", "queue", "queue"]);
+    assert_eq!(result["heavy_builds"]["active_by_host"]["usa-vps"], 1);
+    assert_eq!(store.find_reservation(&route_id(&result["plan"][0])).unwrap().unwrap().host, "usa-vps");
+}
+
+#[test]
+fn omitted_blank_and_capitalised_local_host_are_one_host() {
+    let (_directory, store) = open_store();
+    let omitted = json!({"key": "omitted", "role": "feature", "importance": "high", "resource_class": "heavy_build"});
+    let request = PlanRequest::from_value(&json!({"tasks": [
+        omitted,
+        build_task("capitalised", "Local"),
+        build_task("blank", "   "),
+    ]}))
+    .unwrap();
+    let result = plan(&store, &all_surge(), &request, NOW);
+    assert_eq!(decisions(&result), ["start_now", "queue", "queue"]);
+    assert_eq!(result["heavy_builds"]["active_by_host"]["local"], 1);
+    assert_eq!(store.find_reservation(&route_id(&result["plan"][0])).unwrap().unwrap().host, "local");
+}
+
+#[test]
+fn heavy_build_never_combines_even_when_routine_and_the_pool_is_capped() {
+    let (_directory, store) = open_store();
+    let request = gemini_request(vec![
+        research_task("a", "normal"),
+        research_task("b", "normal"),
+        research_task("c", "normal"),
+        heavy_build_on("build", "build-host", "normal"),
+    ]);
+    let result = plan(&store, &all_surge(), &request, NOW);
+    assert_eq!(decisions(&result), ["start_now", "start_now", "start_now", "queue"]);
+    assert_eq!(result["plan"][3]["reason"], "pool_limit");
+    assert!(result["plan"][3].get("combine_with").is_none());
+}
+
+#[test]
+fn heavy_builds_count_against_the_pool_limit() {
+    let (_directory, store) = open_store();
+    let request = gemini_request(vec![
+        heavy_build_on("build-one", "host-one", "high"),
+        heavy_build_on("build-two", "host-two", "high"),
+        heavy_build_on("build-three", "host-three", "high"),
+        research_task("agent", "high"),
+        heavy_build_on("build-four", "host-four", "high"),
+    ]);
+    let result = plan(&store, &all_surge(), &request, NOW);
+    assert_eq!(decisions(&result), ["start_now", "start_now", "start_now", "queue", "queue"]);
+    assert_eq!(result["plan"][3]["reason"], "pool_limit");
+    assert_eq!(result["plan"][4]["reason"], "pool_limit");
+    assert_eq!(result["active_counts"]["antigravity-gemini"], 3);
+}
+
+#[test]
+fn task_queued_by_the_host_limit_does_not_hold_a_pool_slot() {
+    let (_directory, store) = open_store();
+    let request = gemini_request(vec![
+        heavy_build_on("build-one", "shared-host", "high"),
+        heavy_build_on("build-two", "shared-host", "high"),
+        research_task("agent-one", "high"),
+        research_task("agent-two", "high"),
+        research_task("agent-three", "high"),
+    ]);
+    let result = plan(&store, &all_surge(), &request, NOW);
+    assert_eq!(decisions(&result), ["start_now", "queue", "start_now", "start_now", "queue"]);
+    assert_eq!(result["plan"][1]["reason"], "host_heavy_build_limit");
+    assert_eq!(result["plan"][4]["reason"], "pool_limit");
+    assert_eq!(result["active_counts"]["antigravity-gemini"], 3);
+    assert!(store.find_reservation(&route_id(&result["plan"][1])).unwrap().is_none());
+}
+
+#[test]
+fn assignment_wait_queues_without_a_reservation() {
+    let (_directory, store) = open_store();
+    let request = PlanRequest::from_value(&json!({"tasks": [{"key": "held", "role": "feature"}]})).unwrap();
+    let result = plan(&store, &all_cooling_down(), &request, NOW);
+    assert_eq!(result["plan"][0]["assignment"]["decision"], "wait");
+    assert_eq!(decisions(&result), ["queue"]);
+    assert_eq!(result["plan"][0]["reason"], "assignment_wait");
+    assert!(result["plan"][0].get("reservation_expires_at").is_none());
+    assert!(store.find_reservation(&route_id(&result["plan"][0])).unwrap().is_none());
+    assert_eq!(result["active_counts"]["antigravity-gemini"], 0);
+}
+
+#[test]
+fn unsupported_author_family_rejects_the_whole_plan_without_reserving() {
+    let (_directory, store) = open_store();
+    let request = PlanRequest::from_value(&json!({"tasks": [
+        {"key": "good", "role": "research", "importance": "high"},
+        {"key": "bad", "role": "research", "author_family": "claud"},
+    ]}));
+    let error = match request {
+        Ok(request) => plan_batch(&store, &all_surge(), &request, NOW).unwrap_err(),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, "ValueError");
+    assert!(error.message.contains("author_family"));
+    let all_slots_free = gemini_request(vec![
+        research_task("x", "high"),
+        research_task("y", "high"),
+        research_task("z", "high"),
+    ]);
+    assert_eq!(decisions(&plan(&store, &all_surge(), &all_slots_free, NOW)), ["start_now", "start_now", "start_now"]);
+}
+
+fn maximal_valid_plan_body() -> String {
+    let tasks: Vec<Value> = (0..50)
+        .map(|index| {
+            json!({
+                "key": format!("{index:02}{}", "k".repeat(98)),
+                "role": "strongest-judgment",
+                "importance": "critical",
+                "task_kind": "architecture",
+                "author_family": "claude",
+                "resource_class": "heavy_build",
+                "host": format!("{index:02}{}", "h".repeat(98)),
+            })
+        })
+        .collect();
+    json!({"tasks": tasks, "available_models": ["gemini-4-neon", "grok-4.7"]}).to_string()
+}
+
+#[test]
+fn daemon_accepts_the_largest_valid_plan_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server(
+        test_config(directory.path()),
+        scenario_collector(["surge", "surge", "surge", "surge"]),
+        "secret-tok",
+        None,
+    );
+    let headers = vec![("Authorization", "Bearer secret-tok"), ("Content-Type", "application/json")];
+    let body = maximal_valid_plan_body();
+    assert!(body.len() > annona::daemon::MAX_POST_BODY_BYTES, "{}", body.len());
+    let planned = request(server.address, "POST", "/api/plan", &headers, Some(&body));
+    assert_eq!(planned.status, 200, "{}", planned.body);
+    assert_eq!(planned.json()["plan"].as_array().unwrap().len(), 50);
+}
+
+#[test]
+fn daemon_rejects_an_oversized_plan_body_with_a_clear_400() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server(
+        test_config(directory.path()),
+        scenario_collector(["surge", "surge", "surge", "surge"]),
+        "secret-tok",
+        None,
+    );
+    let headers = vec![("Authorization", "Bearer secret-tok"), ("Content-Type", "application/json")];
+    let body = json!({"tasks": [{"key": "a"}], "available_models": vec!["x".repeat(100); 5000]}).to_string();
+    let rejected = request(server.address, "POST", "/api/plan", &headers, Some(&body));
+    assert_eq!(rejected.status, 400, "{}", rejected.body);
+    assert!(rejected.body.contains("too large"), "{}", rejected.body);
+}
+
+#[test]
+fn daemon_validates_the_plan_before_polling_the_overview() {
+    let directory = tempfile::tempdir().unwrap();
+    let failing: Arc<annona::collectors::CollectorFn> =
+        Arc::new(|_config, _store, _probe| Err(annona::error::Error::runtime("no overview available")));
+    let server = start_server(test_config(directory.path()), failing, "secret-tok", None);
+    let headers = vec![("Authorization", "Bearer secret-tok"), ("Content-Type", "application/json")];
+    let malformed = json!({"tasks": []}).to_string();
+    assert_eq!(request(server.address, "POST", "/api/plan", &headers, Some(&malformed)).status, 400);
+    let bad_family = json!({"tasks": [{"key": "a", "author_family": "claud"}]}).to_string();
+    assert_eq!(request(server.address, "POST", "/api/plan", &headers, Some(&bad_family)).status, 400);
+    let valid = json!({"tasks": [{"key": "a"}]}).to_string();
+    assert_eq!(request(server.address, "POST", "/api/plan", &headers, Some(&valid)).status, 503);
+}
+
+#[test]
+fn mcp_validates_the_plan_before_collecting_an_overview() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path());
+    let store = Arc::new(Store::open(&config.db_path()).unwrap());
+    let failing: Arc<annona::collectors::CollectorFn> =
+        Arc::new(|_config, _store, _probe| Err(annona::error::Error::runtime("no overview available")));
+    let context = McpContext::new(config).with_store(store).with_collector(failing);
+    let response = call_tool(&context, "annona_plan", json!({"tasks": [{"key": "a", "role": "wizard"}]}));
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("unsupported role"), "{text}");
+}

@@ -19,7 +19,7 @@ use crate::mcp::{compact_overview, compact_route};
 use crate::metrics::render_prometheus_metrics;
 use crate::assignment::{route_with_assignment, AssignmentFilters};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES};
-use crate::plan::{run_plan, run_reserve};
+use crate::plan::{plan_batch, run_reserve, PlanRequest, MAX_PLAN_BODY_BYTES};
 use crate::reservation::{CONFLICT_KIND, NOT_FOUND_KIND};
 use crate::store::Store;
 use crate::util::{
@@ -30,6 +30,7 @@ use crate::VERSION;
 pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 pub const WILDCARD_HOSTS: [&str; 2] = ["0.0.0.0", "::"];
 pub const MAX_POST_BODY_BYTES: usize = 16384;
+const MAX_DRAINED_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 65536;
 const MAX_HEADER_COUNT: usize = 100;
 const IDLE_AFTER_SEC: f64 = 900.0;
@@ -603,6 +604,13 @@ fn handle_get<R>(context: &ServerContext, request: &Request<R>) -> Reply<Respons
     }
 }
 
+fn body_limit_for(path: &str) -> usize {
+    match path {
+        "/api/plan" => MAX_PLAN_BODY_BYTES,
+        _ => MAX_POST_BODY_BYTES,
+    }
+}
+
 fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Value, String> {
     let raw_length = request.header("content-length").unwrap_or("").to_string();
     if raw_length.is_empty() {
@@ -612,7 +620,14 @@ fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Valu
         .trim()
         .parse()
         .map_err(|_| "invalid Content-Length".to_string())?;
-    if length < 0 || length as usize > MAX_POST_BODY_BYTES {
+    if length < 0 {
+        return Err("request body too large".to_string());
+    }
+    if length as usize > body_limit_for(&request.path) {
+        let _ = std::io::copy(
+            &mut request.reader.by_ref().take((length as u64).min(MAX_DRAINED_BODY_BYTES)),
+            &mut std::io::sink(),
+        );
         return Err("request body too large".to_string());
     }
     if length == 0 {
@@ -770,8 +785,12 @@ fn reservation_error(error: Error) -> Response {
 }
 
 fn handle_plan(context: &ServerContext, body: &Value) -> Reply<Response> {
+    let request = match PlanRequest::from_value(body) {
+        Ok(request) => request,
+        Err(error) => return Ok(reservation_error(error)),
+    };
     let overview = latest_or_poll(context)?;
-    match run_plan(&context.store, &overview, body, now_ts()) {
+    match plan_batch(&context.store, &overview, &request, now_ts()) {
         Ok(plan) => Ok(json_response(200, &plan)),
         Err(error) => Ok(reservation_error(error)),
     }

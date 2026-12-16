@@ -68,11 +68,13 @@ fn request_json(
     } else {
         format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
     };
-    if stream.write_all(head.as_bytes()).is_err() || (!payload.is_empty() && stream.write_all(&payload).is_err()) {
+    let sent = stream.write_all(head.as_bytes()).is_ok() && (payload.is_empty() || stream.write_all(&payload).is_ok());
+    let mut raw = Vec::new();
+    let read = stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw);
+    if !sent && raw.is_empty() {
         return Ok(None);
     }
-    let mut raw = Vec::new();
-    stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw)?;
+    read?;
     parse_response(&raw).map(Some)
 }
 

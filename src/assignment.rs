@@ -536,7 +536,7 @@ pub fn new_route_id(now: f64) -> String {
     )
 }
 
-fn declared_author_family(filters: &AssignmentFilters) -> Result<Option<ModelFamily>> {
+pub(crate) fn declared_author_family(filters: &AssignmentFilters) -> Result<Option<ModelFamily>> {
     let Some(given) = filters.author_family.map(str::trim).filter(|given| !given.is_empty()) else {
         return Ok(None);
     };

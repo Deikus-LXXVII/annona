@@ -51,7 +51,7 @@ annona serve
 - `GET /api/history?pool_id=claude&hours=168` — historical weekly burn trajectory
 - `GET /metrics` — Prometheus exposition format
 - `POST /api/plan` — plan a batch of tasks and reserve slots (see Plans and reservations)
-- `POST /api/reserve` — `{"action":"confirm|heartbeat|release","assignment_id":"rt_..."}`; unknown id returns `404`, a reservation that is released or expired returns `409`
+- `POST /api/reserve` — `{"action":"confirm|heartbeat|release","assignment_id":"rt_..."}`; unknown id returns `404`; `confirm` or `heartbeat` on a released or expired reservation returns `409`; `release` on a released or expired reservation returns `200` with its final state
 - `POST /api/probe` — cooldown-protected live refresh (`{"provider":"all"}`)
 - `POST /api/anchor` — set manual anchor (`{"pool_id":"cursor-grok","used_pct":40,"resets_at":"2026-12-14T08:00:00Z"}`)
 
@@ -96,7 +96,7 @@ Several agents that run at once must not exceed a provider's concurrency limit o
  "available_models": ["claude-sonnet-5-5", "gemini-4-neon", "grok-4.7"]}
 ```
 
-Task fields: `key` (required, unique in the batch), `role`, `importance`, `task_kind`, `author_family`, `resource_class` (`subagent` default, or `heavy_build`), `host` (default `local`). The answer holds `plan` (one entry per task), `active_counts` (planned plus active reservations per pool), `limits` (per pool, `null` = no cap), and `heavy_builds`.
+Task fields: `key` (required, unique in the batch), `role`, `importance`, `task_kind`, `author_family`, `resource_class` (`subagent` default, or `heavy_build`), `host` (default `local`; trimmed and compared in lower case). A plan holds 1 to 50 tasks, each text field at most 100 characters, `available_models` at most 64 entries; `POST /api/plan` accepts bodies up to the worst case of those limits and answers `400` above it. The answer holds `plan` (one entry per task), `active_counts` (planned plus active reservations per pool), `limits` (per pool, `null` = no cap), and `heavy_builds`.
 
 Each plan entry has `key`, `decision`, `reason`, and `assignment` (the same object as `annona_route`, with `route_id`):
 
@@ -106,7 +106,7 @@ Each plan entry has `key`, `decision`, `reason`, and `assignment` (the same obje
 
 Limits: `antigravity-gemini` allows 3 at once (the Neon rule). Every other pool allows its mode `max_subagents` (`null` in `BURN` and `STANDARD`). A pool with both takes the smaller. A `heavy_build` task also counts against its pool, and a host runs one `heavy_build` at a time.
 
-`annona_reserve` (`action`, `assignment_id`) moves a reservation through `planned -> active -> released`. `confirm` activates it, `heartbeat` extends the lease, `release` frees the slot. A reservation lasts 30 minutes from its last confirm or heartbeat; after that it is `expired`, frees its slot, and can no longer be confirmed or extended. Repeating `confirm` or `release` returns the same state. Expired reservations are swept on every plan, reserve, and route call, so no background timer runs. Both tools work directly on the database when the daemon is offline, and each plan runs in one `BEGIN IMMEDIATE` transaction so two agents cannot take the last slot.
+`annona_reserve` (`action`, `assignment_id`) moves a reservation through `planned -> active -> released`. `confirm` activates it, `heartbeat` extends the lease, `release` frees the slot. A reservation lasts 30 minutes from its last confirm or heartbeat; after that it is `expired`, frees its slot, and can no longer be confirmed or extended. Repeating `confirm` or `release` returns the same state. `confirm` or `heartbeat` on a released or expired reservation fails with `409`, and the expiry of other reservations found during that call is still saved. Expired reservations are swept on every plan, reserve, and route call, so no background timer runs. Both tools work directly on the database when the daemon is offline, and each plan runs in one `BEGIN IMMEDIATE` transaction so two agents cannot take the last slot.
 
 ## Local Unix socket
 

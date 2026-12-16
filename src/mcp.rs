@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::ipc;
 use crate::assignment::{route_with_assignment, AssignmentFilters};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
-use crate::plan::{run_plan, run_reserve, MAX_PLAN_TASKS};
+use crate::plan::{plan_batch, run_reserve, PlanRequest, MAX_PLAN_TASKS};
 use crate::reservation::DEFAULT_HOST;
 use crate::store::Store;
 use crate::util::{
@@ -605,8 +605,9 @@ fn execute_tool(context: &McpContext, store: &Store, name: &str, arguments: &Map
             Ok(if flag(arguments, "verbose") { route } else { compact_route(&route) })
         }
         "annona_plan" => {
+            let request = PlanRequest::from_value(&Value::Object(arguments.clone()))?;
             let overview = current_overview(context, store, false)?;
-            run_plan(store, &overview, &Value::Object(arguments.clone()), now_ts())
+            plan_batch(store, &overview, &request, now_ts())
         }
         "annona_reserve" => run_reserve(store, &Value::Object(arguments.clone()), now_ts()),
         "annona_history" => {

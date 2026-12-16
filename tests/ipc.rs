@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use annona::daemon::{bind_unix_socket, serve_unix};
-use annona::ipc::{encode_query_component, get_json};
+use annona::ipc::{encode_query_component, get_json, post_json};
 use annona::mcp::{handle_request, McpContext};
 use annona::store::Store;
 use serde_json::{json, Value};
@@ -270,4 +270,16 @@ fn mcp_plan_and_reserve_go_through_the_daemon_socket_and_share_one_ledger() {
     assert_eq!(confirmed["state"], "active");
     let direct = Store::open(&config.db_path()).unwrap();
     assert_eq!(direct.find_reservation(&id).unwrap().unwrap().state.code(), "active");
+}
+
+#[test]
+fn oversized_plan_body_over_the_socket_is_an_error_not_a_silent_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_socket_server_with(directory.path(), "", scenario_collector(["surge", "surge", "surge", "surge"]));
+    let oversized = json!({"tasks": [{"key": "a"}], "available_models": vec!["x".repeat(100); 5000]});
+    let error = post_json(&server.path, "/api/plan", &oversized).unwrap_err();
+    assert!(error.message.contains("too large") && error.message.contains("400"), "{}", error.message);
+
+    let fits = json!({"tasks": [{"key": "a", "role": "research"}], "available_models": ["gemini-4-neon"]});
+    assert!(post_json(&server.path, "/api/plan", &fits).unwrap().is_some());
 }

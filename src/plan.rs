@@ -2,16 +2,17 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::assignment::{evaluate_route, AssignmentFilters, POOL_REGISTRY};
+use crate::assignment::{declared_author_family, evaluate_route, AssignmentFilters, POOL_REGISTRY};
 use crate::error::{Error, Result};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
 use crate::reservation::{
     expire_due, heavy_build_counts_by_host, insert_planned, pool_concurrency_limit, slot_counts_by_pool,
-    NewReservation, ReservationEvent, ResourceClass, DEFAULT_HOST, HEAVY_BUILDS_PER_HOST,
+    normalize_host, NewReservation, ReservationEvent, ResourceClass, HEAVY_BUILDS_PER_HOST,
 };
 use crate::store::Store;
 
 pub const MAX_PLAN_TASKS: usize = 50;
+pub const MAX_AVAILABLE_MODELS: usize = 64;
 const MAX_TEXT_CHARACTERS: usize = 100;
 const TASK_FIELDS: [&str; 7] = [
     "key",
@@ -22,6 +23,24 @@ const TASK_FIELDS: [&str; 7] = [
     "resource_class",
     "host",
 ];
+
+const WORST_ENCODED_BYTES_PER_CHARACTER: usize = 6;
+const WORST_ENCODED_TEXT_BYTES: usize = MAX_TEXT_CHARACTERS * WORST_ENCODED_BYTES_PER_CHARACTER + 2;
+const JSON_OBJECT_ENVELOPE_BYTES: usize = 64;
+
+const fn worst_encoded_task_bytes() -> usize {
+    let mut total = 2;
+    let mut index = 0;
+    while index < TASK_FIELDS.len() {
+        total += TASK_FIELDS[index].len() + 3 + 1 + WORST_ENCODED_TEXT_BYTES;
+        index += 1;
+    }
+    total
+}
+
+pub const MAX_PLAN_BODY_BYTES: usize = JSON_OBJECT_ENVELOPE_BYTES
+    + MAX_PLAN_TASKS * (worst_encoded_task_bytes() + 1)
+    + MAX_AVAILABLE_MODELS * (WORST_ENCODED_TEXT_BYTES + 1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanDecision {
@@ -123,14 +142,19 @@ impl PlanTask {
             Some(code) => ResourceClass::parse(&code).unwrap_or(ResourceClass::Subagent),
             None => ResourceClass::Subagent,
         };
+        let author_family = text_field(task, "author_family")?;
+        declared_author_family(&AssignmentFilters {
+            author_family: author_family.as_deref(),
+            ..AssignmentFilters::default()
+        })?;
         Ok(Self {
             key,
             role: enum_field(task, "role", &PSTACK_ROLES)?,
             importance: enum_field(task, "importance", &IMPORTANCE_LEVELS)?,
             task_kind: enum_field(task, "task_kind", &TASK_KINDS)?.unwrap_or_else(|| "general".to_string()),
-            author_family: text_field(task, "author_family")?,
+            author_family,
             resource_class,
-            host: text_field(task, "host")?.unwrap_or_else(|| DEFAULT_HOST.to_string()),
+            host: normalize_host(&text_field(task, "host")?.unwrap_or_default()),
         })
     }
 }
@@ -157,19 +181,33 @@ impl PlanRequest {
         }
         let available_models = match object.get("available_models") {
             None | Some(Value::Null) => None,
-            Some(Value::Array(items)) => Some(
-                items
-                    .iter()
-                    .map(|item| {
-                        item.as_str()
-                            .map(|model| model.trim().to_string())
-                            .ok_or_else(|| Error::value("available_models must hold strings"))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .filter(|model| !model.is_empty())
-                    .collect(),
-            ),
+            Some(Value::Array(items)) => {
+                if items.len() > MAX_AVAILABLE_MODELS {
+                    return Err(Error::value(format!("available_models must hold at most {MAX_AVAILABLE_MODELS} entries")));
+                }
+                Some(
+                    items
+                        .iter()
+                        .map(|item| {
+                            item.as_str()
+                                .map(|model| model.trim().to_string())
+                                .ok_or_else(|| Error::value("available_models must hold strings"))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter()
+                        .filter(|model| !model.is_empty())
+                        .map(|model| {
+                            if model.chars().count() > MAX_TEXT_CHARACTERS {
+                                Err(Error::value(format!(
+                                    "available_models entries must be at most {MAX_TEXT_CHARACTERS} characters"
+                                )))
+                            } else {
+                                Ok(model)
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            }
             Some(_) => return Err(Error::value("available_models must be array")),
         };
         Ok(Self { tasks, available_models })
@@ -333,10 +371,6 @@ fn limits(pools: &[Value]) -> Value {
     Value::Object(limits)
 }
 
-pub fn run_plan(store: &Store, overview: &Value, body: &Value, now: f64) -> Result<Value> {
-    plan_batch(store, overview, &PlanRequest::from_value(body)?, now)
-}
-
 pub fn run_reserve(store: &Store, body: &Value, now: f64) -> Result<Value> {
     let object = body
         .as_object()
@@ -357,4 +391,25 @@ pub fn run_reserve(store: &Store, body: &Value, now: f64) -> Result<Value> {
         .filter(|id| !id.is_empty())
         .ok_or_else(|| Error::value("missing required parameter: assignment_id"))?;
     Ok(store.apply_reservation_event(assignment_id, event, now)?.to_value())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worst_case_plan_body_fits_the_plan_body_limit() {
+        let worst_text = "\u{1}".repeat(MAX_TEXT_CHARACTERS);
+        let task = json!({
+            "key": worst_text, "role": worst_text, "importance": worst_text, "task_kind": worst_text,
+            "author_family": worst_text, "resource_class": worst_text, "host": worst_text,
+        });
+        let body = json!({
+            "tasks": vec![task; MAX_PLAN_TASKS],
+            "available_models": vec![worst_text.clone(); MAX_AVAILABLE_MODELS],
+        })
+        .to_string();
+        assert!(body.len() <= MAX_PLAN_BODY_BYTES, "{} > {MAX_PLAN_BODY_BYTES}", body.len());
+        assert!(body.len() * 10 > MAX_PLAN_BODY_BYTES * 9, "limit is not tight: {} vs {MAX_PLAN_BODY_BYTES}", body.len());
+    }
 }

@@ -12,6 +12,15 @@ pub const DEFAULT_HOST: &str = "local";
 
 const STATIC_POOL_CEILINGS: [(&str, i64); 1] = [("antigravity-gemini", 3)];
 
+pub fn normalize_host(text: &str) -> String {
+    let normalized = text.trim().to_lowercase();
+    if normalized.is_empty() {
+        DEFAULT_HOST.to_string()
+    } else {
+        normalized
+    }
+}
+
 pub const NOT_FOUND_KIND: &str = "NotFound";
 pub const CONFLICT_KIND: &str = "Conflict";
 
@@ -230,7 +239,12 @@ pub fn heavy_build_counts_by_host(connection: &Connection) -> Result<HashMap<Str
          where state in ('planned', 'active') and resource_class = 'heavy_build' group by host",
     )?;
     let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
-    Ok(rows.collect::<std::result::Result<HashMap<_, _>, _>>()?)
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    for row in rows {
+        let (host, count) = row?;
+        *counts.entry(normalize_host(&host)).or_insert(0) += count;
+    }
+    Ok(counts)
 }
 
 pub fn insert_planned(connection: &Connection, reservation: &NewReservation) -> Result<f64> {
@@ -245,7 +259,7 @@ pub fn insert_planned(connection: &Connection, reservation: &NewReservation) -> 
             reservation.pool_id,
             reservation.model,
             reservation.role,
-            reservation.host,
+            normalize_host(reservation.host),
             reservation.resource_class.code(),
             reservation.owner_task_id,
             reservation.created_at,
@@ -273,31 +287,40 @@ impl Store {
     ) -> Result<Reservation> {
         self.immediate(|connection| {
             expire_due(connection, now)?;
-            let Some(current) = load_reservation(connection, assignment_id)? else {
-                return Err(Error::new(NOT_FOUND_KIND, format!("unknown assignment_id: {assignment_id}")));
-            };
-            let Some(next_state) = current.state.apply(event) else {
-                return Err(Error::new(
-                    CONFLICT_KIND,
-                    format!(
-                        "reservation {assignment_id} is {}; call annona_plan again for a new slot",
-                        current.state.code()
-                    ),
-                ));
-            };
-            let mut updated = current;
-            updated.state = next_state;
-            if event.renews_lease() {
-                updated.expires_at = now + RESERVATION_TTL_SECONDS;
-                updated.heartbeat_at = now;
-            }
-            connection.execute(
-                "update reservations set state = ?, expires_at = ?, heartbeat_at = ? where assignment_id = ?",
-                params![updated.state.code(), updated.expires_at, updated.heartbeat_at, assignment_id],
-            )?;
-            Ok(updated)
-        })
+            Ok(transition_reservation(connection, assignment_id, event, now))
+        })?
     }
+}
+
+fn transition_reservation(
+    connection: &Connection,
+    assignment_id: &str,
+    event: ReservationEvent,
+    now: f64,
+) -> Result<Reservation> {
+    let Some(current) = load_reservation(connection, assignment_id)? else {
+        return Err(Error::new(NOT_FOUND_KIND, format!("unknown assignment_id: {assignment_id}")));
+    };
+    let Some(next_state) = current.state.apply(event) else {
+        return Err(Error::new(
+            CONFLICT_KIND,
+            format!(
+                "reservation {assignment_id} is {}; call annona_plan again for a new slot",
+                current.state.code()
+            ),
+        ));
+    };
+    let mut updated = current;
+    updated.state = next_state;
+    if event.renews_lease() {
+        updated.expires_at = now + RESERVATION_TTL_SECONDS;
+        updated.heartbeat_at = now;
+    }
+    connection.execute(
+        "update reservations set state = ?, expires_at = ?, heartbeat_at = ? where assignment_id = ?",
+        params![updated.state.code(), updated.expires_at, updated.heartbeat_at, assignment_id],
+    )?;
+    Ok(updated)
 }
 
 #[cfg(test)]
