@@ -1,12 +1,19 @@
 mod support;
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use annona::daemon::{parse_hosts, parse_query, PollOutcome};
 use annona::error::Error;
 use annona::store::Store;
 use serde_json::{json, Value};
-use support::{fake_collector, fake_overview, request, scenario_collector, send_raw, start_server, test_config};
+use support::{
+    fake_collector, fake_overview, request, scenario_collector, send_raw, start_server, start_server_with_limits,
+    test_config,
+};
 
 const TOKEN: &str = "secret-tok";
 
@@ -345,4 +352,148 @@ fn route_endpoint_rejects_unknown_role_and_importance() {
     assert!(bad_importance.body.contains("unsupported importance: urgent"));
     let both = request(server.address, "GET", "/api/route?role=feature&importance=low&task_kind=code", &authorized(), None);
     assert_eq!(both.status, 400);
+}
+
+fn status_of(raw: &[u8]) -> u16 {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0)
+}
+
+fn drip_feed(address: SocketAddr, prefix: &str, interval: Duration, patience: Duration) -> (u16, Duration) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(patience)).unwrap();
+    stream.write_all(prefix.as_bytes()).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let finished = Arc::new(AtomicBool::new(false));
+    let writer_finished = Arc::clone(&finished);
+    let feeder = std::thread::spawn(move || {
+        while !writer_finished.load(Ordering::SeqCst) && writer.write_all(b"x").is_ok() {
+            std::thread::sleep(interval);
+        }
+    });
+    let started = Instant::now();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let elapsed = started.elapsed();
+    finished.store(true, Ordering::SeqCst);
+    feeder.join().unwrap();
+    (status_of(&raw), elapsed)
+}
+
+#[test]
+fn header_only_oversized_post_is_rejected_at_once_without_reading_the_body() {
+    let (_directory, server) = secured_server();
+    for path in ["/api/probe", "/api/plan"] {
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 4194304\r\n\r\n"
+        );
+        let mut stream = TcpStream::connect(server.address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(head.as_bytes()).unwrap();
+        let started = Instant::now();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        assert_eq!(status_of(&raw), 400, "{path}: {}", String::from_utf8_lossy(&raw));
+        assert!(String::from_utf8_lossy(&raw).contains("request body too large"), "{path}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{path}: {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn a_drip_fed_body_is_cut_at_the_request_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server_with_limits(
+        test_config(directory.path()),
+        fake_collector(),
+        TOKEN,
+        None,
+        Some((Duration::from_millis(800), 64)),
+    );
+    let prefix = "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 200\r\n\r\n";
+    let (status, elapsed) = drip_feed(server.address, prefix, Duration::from_millis(50), Duration::from_secs(10));
+    assert_eq!(status, 408);
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test]
+fn a_drip_fed_request_head_is_cut_at_the_request_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server_with_limits(
+        test_config(directory.path()),
+        fake_collector(),
+        TOKEN,
+        None,
+        Some((Duration::from_millis(800), 64)),
+    );
+    let prefix = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
+    let (status, elapsed) = drip_feed(server.address, prefix, Duration::from_millis(50), Duration::from_secs(10));
+    assert_eq!(status, 408);
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test]
+fn connections_beyond_the_handler_cap_get_503_and_slots_return_when_clients_leave() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server_with_limits(
+        test_config(directory.path()),
+        fake_collector(),
+        TOKEN,
+        None,
+        Some((Duration::from_secs(30), 2)),
+    );
+    let first = TcpStream::connect(server.address).unwrap();
+    let second = TcpStream::connect(server.address).unwrap();
+    let mut third = TcpStream::connect(server.address).unwrap();
+    third.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut raw = Vec::new();
+    let _ = third.read_to_end(&mut raw);
+    assert_eq!(status_of(&raw), 503, "{}", String::from_utf8_lossy(&raw));
+
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let recovered = loop {
+        let health = request(server.address, "GET", "/health", &[], None);
+        if health.status == 200 || Instant::now() > deadline {
+            break health.status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(recovered, 200);
+    drop(second);
+}
+
+#[test]
+fn a_rejected_oversized_post_releases_its_handler_slot_within_a_second() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server_with_limits(
+        test_config(directory.path()),
+        fake_collector(),
+        TOKEN,
+        None,
+        Some((Duration::from_secs(30), 1)),
+    );
+    let head = "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 4194304\r\n\r\n";
+    let mut stalled = TcpStream::connect(server.address).unwrap();
+    stalled.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stalled.write_all(head.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = stalled.read_to_end(&mut raw);
+    assert_eq!(status_of(&raw), 400);
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(3);
+    let status = loop {
+        let health = request(server.address, "GET", "/health", &[], None);
+        if health.status == 200 || Instant::now() > deadline {
+            break health.status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(status, 200);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    drop(stalled);
 }

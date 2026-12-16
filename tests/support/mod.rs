@@ -5,6 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use annona::collectors::CollectorFn;
 use annona::config::Config;
@@ -183,16 +184,30 @@ pub fn start_server(
     token: &str,
     allowed_hosts: Option<&[String]>,
 ) -> TestServer {
+    start_server_with_limits(config, collector, token, allowed_hosts, None)
+}
+
+pub fn start_server_with_limits(
+    config: Config,
+    collector: Arc<CollectorFn>,
+    token: &str,
+    allowed_hosts: Option<&[String]>,
+    limits: Option<(Duration, usize)>,
+) -> TestServer {
     let store = Arc::new(Store::open(&config.db_path()).unwrap());
     let poller = PollLoop::new(config.clone(), Arc::clone(&store), collector);
-    let context = Arc::new(ServerContext::new(
+    let mut context = ServerContext::new(
         config,
         Arc::clone(&store),
         poller,
         now_ts(),
         token.to_string(),
         allowed_hosts,
-    ));
+    );
+    if let Some((request_read_deadline, max_connections)) = limits {
+        context = context.with_limits(request_read_deadline, max_connections);
+    }
+    let context = Arc::new(context);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));

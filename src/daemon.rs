@@ -5,10 +5,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -30,12 +30,16 @@ use crate::VERSION;
 pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 pub const WILDCARD_HOSTS: [&str; 2] = ["0.0.0.0", "::"];
 pub const MAX_POST_BODY_BYTES: usize = 16384;
-const MAX_DRAINED_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 65536;
 const MAX_HEADER_COUNT: usize = 100;
 const IDLE_AFTER_SEC: f64 = 900.0;
 const CONNECTION_STACK_BYTES: usize = 1024 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+const REJECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const REJECTED_BODY_LINGER: Duration = Duration::from_millis(500);
+const REJECTED_BODY_LINGER_BYTES: u64 = 4 * 1024 * 1024;
+pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 pub enum PollOutcome {
     Overview(Value),
@@ -180,6 +184,9 @@ pub struct ServerContext {
     pub auth_token: String,
     valid_hosts: HashSet<String>,
     wildcard_bound: bool,
+    request_read_deadline: Duration,
+    max_connections: usize,
+    active_connections: AtomicUsize,
 }
 
 impl ServerContext {
@@ -205,8 +212,58 @@ impl ServerContext {
             auth_token,
             valid_hosts,
             wildcard_bound,
+            request_read_deadline: REQUEST_READ_DEADLINE,
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            active_connections: AtomicUsize::new(0),
         }
     }
+
+    pub fn with_limits(mut self, request_read_deadline: Duration, max_connections: usize) -> Self {
+        self.request_read_deadline = request_read_deadline;
+        self.max_connections = max_connections;
+        self
+    }
+}
+
+struct ConnectionSlot {
+    context: Arc<ServerContext>,
+}
+
+impl ConnectionSlot {
+    fn acquire(context: &Arc<ServerContext>) -> Option<Self> {
+        let previous = context.active_connections.fetch_add(1, Ordering::SeqCst);
+        if previous >= context.max_connections {
+            context.active_connections.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self { context: Arc::clone(context) })
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.context.active_connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct DeadlineReader<S> {
+    stream: S,
+    deadline: Instant,
+}
+
+impl<S: ClientStream> Read for DeadlineReader<S> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request read deadline exceeded"));
+        }
+        self.stream.set_read_wait(remaining.min(CONNECTION_TIMEOUT));
+        self.stream.read(buffer)
+    }
+}
+
+fn is_timeout(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
 }
 
 pub struct Response {
@@ -247,6 +304,7 @@ fn reason_phrase(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         409 => "Conflict",
         414 => "URI Too Long",
         431 => "Request Header Fields Too Large",
@@ -339,6 +397,7 @@ enum ParseFailure {
 fn parse_request<R: BufRead>(mut reader: R) -> std::result::Result<(Request<R>, String), ParseFailure> {
     let request_line = match read_limited_line(&mut reader) {
         Ok(Some(line)) => line,
+        Err(error) if is_timeout(&error) => return Err(ParseFailure::Reply(408, "request timed out")),
         Ok(None) | Err(_) => return Err(ParseFailure::Closed),
     };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -353,6 +412,7 @@ fn parse_request<R: BufRead>(mut reader: R) -> std::result::Result<(Request<R>, 
         let line = match read_limited_line(&mut reader) {
             Ok(Some(line)) => line,
             Ok(None) => break,
+            Err(error) if is_timeout(&error) => return Err(ParseFailure::Reply(408, "request timed out")),
             Err(_) => return Err(ParseFailure::Reply(431, "header line too long")),
         };
         if line.is_empty() {
@@ -611,7 +671,8 @@ fn body_limit_for(path: &str) -> usize {
     }
 }
 
-fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Value, String> {
+fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Value, Response> {
+    let bad_request = |message: &str| error_response(400, message);
     let raw_length = request.header("content-length").unwrap_or("").to_string();
     if raw_length.is_empty() {
         return Ok(json!({}));
@@ -619,16 +680,9 @@ fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Valu
     let length: i64 = raw_length
         .trim()
         .parse()
-        .map_err(|_| "invalid Content-Length".to_string())?;
-    if length < 0 {
-        return Err("request body too large".to_string());
-    }
-    if length as usize > body_limit_for(&request.path) {
-        let _ = std::io::copy(
-            &mut request.reader.by_ref().take((length as u64).min(MAX_DRAINED_BODY_BYTES)),
-            &mut std::io::sink(),
-        );
-        return Err("request body too large".to_string());
+        .map_err(|_| bad_request("invalid Content-Length"))?;
+    if length < 0 || length as usize > body_limit_for(&request.path) {
+        return Err(bad_request("request body too large"));
     }
     if length == 0 {
         return Ok(json!({}));
@@ -639,13 +693,19 @@ fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Valu
         .by_ref()
         .take(length as u64)
         .read_to_end(&mut body)
-        .map_err(|error| error.to_string())?;
-    let text = String::from_utf8(body).map_err(|error| error.to_string())?;
-    let data: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            if is_timeout(&error) {
+                error_response(408, "request timed out")
+            } else {
+                bad_request(&error.to_string())
+            }
+        })?;
+    let text = String::from_utf8(body).map_err(|error| bad_request(&error.to_string()))?;
+    let data: Value = serde_json::from_str(&text).map_err(|error| bad_request(&error.to_string()))?;
     if data.is_object() {
         Ok(data)
     } else {
-        Err("JSON body must be an object".to_string())
+        Err(bad_request("JSON body must be an object"))
     }
 }
 
@@ -813,7 +873,7 @@ fn handle_post<R: Read>(context: &ServerContext, request: &mut Request<R>) -> Re
     }
     let body = match read_json_body(request) {
         Ok(body) => body,
-        Err(message) => return Ok(error_response(400, &message)),
+        Err(response) => return Ok(response),
     };
     let compact = query_flag(request, "compact");
     match request.path.as_str() {
@@ -829,6 +889,8 @@ pub trait ClientStream: Read + Write + Sized + Send + 'static {
     const TRUSTED_LOCAL: bool;
     fn duplicate(&self) -> std::io::Result<Self>;
     fn apply_timeouts(&self, timeout: Duration);
+    fn set_read_wait(&self, wait: Duration);
+    fn finish_writing(&self);
     fn peer_label(&self) -> String;
 }
 
@@ -842,6 +904,14 @@ impl ClientStream for TcpStream {
     fn apply_timeouts(&self, timeout: Duration) {
         let _ = self.set_read_timeout(Some(timeout));
         let _ = self.set_write_timeout(Some(timeout));
+    }
+
+    fn set_read_wait(&self, wait: Duration) {
+        let _ = self.set_read_timeout(Some(wait));
+    }
+
+    fn finish_writing(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
     }
 
     fn peer_label(&self) -> String {
@@ -860,6 +930,14 @@ impl ClientStream for UnixStream {
     fn apply_timeouts(&self, timeout: Duration) {
         let _ = self.set_read_timeout(Some(timeout));
         let _ = self.set_write_timeout(Some(timeout));
+    }
+
+    fn set_read_wait(&self, wait: Duration) {
+        let _ = self.set_read_timeout(Some(wait));
+    }
+
+    fn finish_writing(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
     }
 
     fn peer_label(&self) -> String {
@@ -890,7 +968,10 @@ fn log_request(peer: &str, request_line: &str, status: u16) {
     let _ = stdout.flush();
 }
 
-fn dispatch<S: ClientStream>(context: &ServerContext, request: &mut Request<BufReader<S>>) -> Response {
+fn dispatch<S: ClientStream>(
+    context: &ServerContext,
+    request: &mut Request<BufReader<DeadlineReader<S>>>,
+) -> Response {
     let outcome = catch_unwind(AssertUnwindSafe(|| match request.method.as_str() {
         "GET" => handle_get(context, request),
         "POST" => handle_post(context, request),
@@ -902,18 +983,34 @@ fn dispatch<S: ClientStream>(context: &ServerContext, request: &mut Request<BufR
     }
 }
 
+fn discard_unread_body<S: ClientStream>(request: &mut Request<BufReader<DeadlineReader<S>>>) {
+    request.reader.get_mut().deadline = Instant::now() + REJECTED_BODY_LINGER;
+    let _ = std::io::copy(
+        &mut request.reader.by_ref().take(REJECTED_BODY_LINGER_BYTES),
+        &mut std::io::sink(),
+    );
+}
+
 fn handle_connection<S: ClientStream>(stream: S, context: &ServerContext) {
     stream.apply_timeouts(CONNECTION_TIMEOUT);
     let peer = stream.peer_label();
     let Ok(mut writer) = stream.duplicate() else {
         return;
     };
-    match parse_request(BufReader::new(stream)) {
+    let reader = BufReader::new(DeadlineReader {
+        stream,
+        deadline: Instant::now() + context.request_read_deadline,
+    });
+    match parse_request(reader) {
         Ok((mut request, request_line)) => {
             request.trusted_local = S::TRUSTED_LOCAL;
             let response = dispatch(context, &mut request);
             write_response(&mut writer, &response);
             log_request(&peer, &request_line, response.status);
+            if request.method == "POST" && response.status == 400 {
+                writer.finish_writing();
+                discard_unread_body(&mut request);
+            }
         }
         Err(ParseFailure::Reply(status, message)) => {
             write_response(&mut writer, &error_response(status, message));
@@ -931,13 +1028,21 @@ fn accept_loop<S: ClientStream>(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(stream) = incoming else {
+        let Ok(mut stream) = incoming else {
+            continue;
+        };
+        let Some(slot) = ConnectionSlot::acquire(&context) else {
+            stream.apply_timeouts(REJECTION_WRITE_TIMEOUT);
+            write_response(&mut stream, &error_response(503, "too many connections"));
             continue;
         };
         let connection_context = Arc::clone(&context);
         let _ = thread::Builder::new()
             .stack_size(CONNECTION_STACK_BYTES)
-            .spawn(move || handle_connection(stream, &connection_context));
+            .spawn(move || {
+                let _slot = slot;
+                handle_connection(stream, &connection_context);
+            });
     }
 }
 

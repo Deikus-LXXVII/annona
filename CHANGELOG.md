@@ -17,6 +17,7 @@
 - `swarm_split` now covers only role-eligible pools; `swarm_split_global` keeps the all-pool split when it differs.
 - Every route decision is stored in the new `route_decisions` table with the same 35-day retention as snapshots.
 - `routing_guidance` for a quality hold with an unknown reset now says `recovery time unknown` instead of `0s until recovery`.
+- Daemon requests: a `POST` whose `Content-Length` exceeds the route limit gets `400` at once without reading the body. The earlier drain let a client hold a handler thread for 30 s per read; now the daemon sends the reply, closes its write side, and discards at most 4 MiB for at most 0.5 s so the client still sees the `400` instead of a connection reset. The whole request head and body must arrive within 10 seconds, else `408`. At most 64 connections are handled at once; more get `503`.
 
 ## 1.1.0
 
