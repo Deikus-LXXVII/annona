@@ -17,7 +17,8 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::mcp::{compact_overview, compact_route};
 use crate::metrics::render_prometheus_metrics;
-use crate::pacing::{recommend_route_with_split, RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES};
+use crate::assignment::{route_with_assignment, AssignmentFilters};
+use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES};
 use crate::store::Store;
 use crate::util::{
     display_or, finite, now_ts, parse_iso_timestamp, round_to, scrub_text, truncate_chars,
@@ -259,6 +260,10 @@ impl<R> Request<R> {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    fn query_has(&self, name: &str) -> bool {
+        self.query.iter().any(|(key, _)| key == name)
     }
 
     fn query_value(&self, name: &str) -> Option<&str> {
@@ -540,19 +545,46 @@ fn handle_get<R>(context: &ServerContext, request: &Request<R>) -> Reply<Respons
             {
                 return Ok(error_response(400, &format!("unsupported importance: {importance}")));
             }
+            let require_independent_review = match request.query_value("require_independent_review") {
+                None => None,
+                Some(value) => match value.trim().to_lowercase().as_str() {
+                    "1" | "true" | "yes" => Some(true),
+                    "0" | "false" | "no" => Some(false),
+                    other => {
+                        return Ok(error_response(
+                            400,
+                            &format!("unsupported require_independent_review: {other}"),
+                        ))
+                    }
+                },
+            };
+            let available_models: Option<Vec<String>> = request.query_has("available_models").then(|| {
+                request
+                    .query_value("available_models")
+                    .unwrap_or("")
+                    .split(',')
+                    .map(|model| model.trim().to_string())
+                    .filter(|model| !model.is_empty())
+                    .collect()
+            });
             let compact = query_flag(request, "compact");
             let overview = latest_or_poll(context)?;
-            let no_pools = Vec::new();
-            let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
-            let route = recommend_route_with_split(
-                pools,
+            let route = route_with_assignment(
+                &context.store,
+                &overview,
                 &RouteRequest {
                     task_kind: &task_kind,
                     role: role.as_deref().filter(|role| !role.is_empty()),
                     urgency: &urgency,
                     importance: importance.as_deref().filter(|importance| !importance.is_empty()),
                 },
-            );
+                &AssignmentFilters {
+                    author_family: request.query_value("author_family"),
+                    available_models: available_models.as_deref(),
+                    require_independent_review,
+                },
+            )
+            .map_err(internal_error)?;
             let payload = if compact { compact_route(&route) } else { route };
             Ok(json_response(200, &payload))
         }

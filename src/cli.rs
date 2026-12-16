@@ -11,7 +11,8 @@ use crate::daemon::run_daemon;
 use crate::error::{Error, Result};
 use crate::mcp::{run_stdio, McpContext};
 use crate::metrics::render_prometheus_metrics;
-use crate::pacing::{recommend_route_with_split, RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
+use crate::assignment::{route_with_assignment, AssignmentFilters};
+use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
 use crate::store::Store;
 use crate::updater;
 use crate::util::{now_ts, parse_iso_timestamp, which};
@@ -29,7 +30,7 @@ struct CommandSpec {
 const COMMANDS: [CommandSpec; 10] = [
     CommandSpec { name: "doctor", help: "verify quota collectors and print summary", flags: &[], options: &[], positionals: &[], required_options: &[] },
     CommandSpec { name: "status", help: "print live quota status and pacing modes", flags: &["--refresh", "--prometheus"], options: &[], positionals: &[], required_options: &[] },
-    CommandSpec { name: "route", help: "recommend best provider pool and concurrency for a task", flags: &["--refresh"], options: &["--task-kind", "--role", "--urgency", "--importance"], positionals: &[], required_options: &[] },
+    CommandSpec { name: "route", help: "recommend best provider pool and concurrency for a task", flags: &["--refresh"], options: &["--task-kind", "--role", "--urgency", "--importance", "--author-family", "--available-models", "--require-independent-review"], positionals: &[], required_options: &[] },
     CommandSpec { name: "history", help: "print historical quota snapshots", flags: &[], options: &["--pool-id", "--hours"], positionals: &[], required_options: &[] },
     CommandSpec { name: "anchor", help: "set manual calibration anchor for a pool", flags: &[], options: &["--used", "--resets-at", "--note"], positionals: &["pool_id"], required_options: &["--used", "--resets-at"] },
     CommandSpec { name: "probe", help: "run cooldown-protected live quota probe", flags: &["--force"], options: &["--provider"], positionals: &[], required_options: &[] },
@@ -235,12 +236,10 @@ fn run_status(config: &Config, parsed: &ParsedArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_route(config: &Config, parsed: &ParsedArgs, request: &RouteRequest) -> Result<()> {
+fn run_route(config: &Config, parsed: &ParsedArgs, request: &RouteRequest, filters: &AssignmentFilters) -> Result<()> {
     let store = Store::open(&config.db_path())?;
     let overview = current_or_collect(config, &store, parsed.flag("--refresh"))?;
-    let no_pools = Vec::new();
-    let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
-    emit_line(&pretty(&recommend_route_with_split(pools, request)));
+    emit_line(&pretty(&route_with_assignment(&store, &overview, request, filters)?));
     Ok(())
 }
 
@@ -351,7 +350,21 @@ fn dispatch_command(spec: &CommandSpec, parsed: &ParsedArgs) -> std::result::Res
             let urgency = choice_option(parsed, "--urgency", &["normal", "high"], "normal")?;
             let role = optional_choice_option(parsed, "--role", &PSTACK_ROLES)?;
             let importance = optional_choice_option(parsed, "--importance", &IMPORTANCE_LEVELS)?;
-            run_route(&config, parsed, &RouteRequest { task_kind, role, urgency, importance })
+            let require_independent_review = optional_choice_option(parsed, "--require-independent-review", &["true", "false"])?
+                .map(|given| given == "true");
+            let available_models: Option<Vec<String>> = parsed.option("--available-models").map(|given| {
+                given
+                    .split(',')
+                    .map(|model| model.trim().to_string())
+                    .filter(|model| !model.is_empty())
+                    .collect()
+            });
+            let filters = AssignmentFilters {
+                author_family: parsed.option("--author-family"),
+                available_models: available_models.as_deref(),
+                require_independent_review,
+            };
+            run_route(&config, parsed, &RouteRequest { task_kind, role, urgency, importance }, &filters)
         }
         "history" => {
             let hours = number_option(parsed, "--hours", "int", 168_i64)?;

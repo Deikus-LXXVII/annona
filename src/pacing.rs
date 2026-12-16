@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
@@ -1043,7 +1043,7 @@ fn apply_quality_order(candidates: &mut Vec<Candidate>) -> QualityOutcome {
     }
 }
 
-fn align_policy_with_quality(mut policy: Value, best_fit_pools: &[&str]) -> Value {
+fn restrict_policy_targets(mut policy: Value, allowed: impl Fn(&str) -> bool) -> Value {
     if let Some(object) = policy.as_object_mut() {
         let filtered: Vec<Value> = object
             .get("offload_targets")
@@ -1055,7 +1055,7 @@ fn align_policy_with_quality(mut policy: Value, best_fit_pools: &[&str]) -> Valu
                         target
                             .get("pool_id")
                             .and_then(Value::as_str)
-                            .is_some_and(|pool_id| best_fit_pools.contains(&pool_id))
+                            .is_some_and(&allowed)
                     })
                     .cloned()
                     .collect()
@@ -1135,13 +1135,33 @@ fn routing_guidance(
 }
 
 pub fn recommend_route(pools: &[Value], request: &RouteRequest) -> Value {
+    recommend_route_restricted(pools, request, None)
+}
+
+pub fn resolve_route_profile(request: &RouteRequest) -> &'static RoleProfile {
+    resolve_profile(request)
+}
+
+pub fn resolve_route_importance(request: &RouteRequest) -> &'static str {
+    effective_importance(resolve_profile(request), request)
+}
+
+pub fn recommend_route_restricted(
+    pools: &[Value],
+    request: &RouteRequest,
+    eligible_pools: Option<&HashSet<String>>,
+) -> Value {
     let profile = resolve_profile(request);
     let importance = effective_importance(profile, request);
     let quality_priority = matches!(importance, "high" | "critical");
     let urgency = request.urgency;
     let mut by_id: HashMap<&str, &Value> = HashMap::new();
     for pool in pools {
-        if let Some(pool_id) = pool.get("pool_id").and_then(Value::as_str) {
+        if let Some(pool_id) = pool
+            .get("pool_id")
+            .and_then(Value::as_str)
+            .filter(|pool_id| eligible_pools.is_none_or(|eligible| eligible.contains(*pool_id)))
+        {
             by_id.insert(pool_id, pool);
         }
     }
@@ -1204,13 +1224,17 @@ pub fn recommend_route(pools: &[Value], request: &RouteRequest) -> Value {
         None => (Value::Null, Value::Null),
     };
 
-    if quality_priority {
+    if quality_priority || eligible_pools.is_some() {
         for candidate in &mut candidates {
             if let Some(object) = candidate.entry.as_object_mut() {
                 if let Some(policy) = object.get("subagent_policy").cloned() {
+                    let allowed = |pool_id: &str| {
+                        (!quality_priority || profile.best_fit_pools.contains(&pool_id))
+                            && eligible_pools.is_none_or(|eligible| eligible.contains(pool_id))
+                    };
                     object.insert(
                         "subagent_policy".to_string(),
-                        align_policy_with_quality(policy, profile.best_fit_pools),
+                        restrict_policy_targets(policy, allowed),
                     );
                 }
             }
@@ -1265,6 +1289,10 @@ pub fn recommend_routing(pools: &[Value], task_kind: &str, urgency: &str) -> Val
 }
 
 pub fn compute_swarm_split(pools: &[Value]) -> Value {
+    compute_swarm_split_for(pools, None)
+}
+
+pub fn compute_swarm_split_for(pools: &[Value], eligible_pools: Option<&HashSet<String>>) -> Value {
     let weighted: Vec<(String, f64)> = pools
         .iter()
         .filter_map(|pool| {
@@ -1273,7 +1301,10 @@ pub fn compute_swarm_split(pools: &[Value]) -> Value {
             if !burning || !truthy_optional(pacing.get("can_dispatch")) {
                 return None;
             }
-            let pool_id = pool.get("pool_id").and_then(Value::as_str)?;
+            let pool_id = pool
+                .get("pool_id")
+                .and_then(Value::as_str)
+                .filter(|pool_id| eligible_pools.is_none_or(|eligible| eligible.contains(*pool_id)))?;
             let five_h = finite_float(pacing.get("five_hour_used_pct"))
                 .unwrap_or(0.0)
                 .clamp(0.0, 100.0);

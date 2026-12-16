@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `annona_route`, `GET /api/route`, and `annona route` now return an `assignment` object that an orchestrator can dispatch as-is: `route_id`, `decision` (`dispatch`, `wait`, `unavailable`), `target` (`pool_id`, `driver_kind`, `provider_instance_id`, `model`, `options`), `skill`, `fallback`, `reason`, `wait_seconds`, `snapshot_age_sec`, and `stale`.
+- New optional inputs: `author_family`, `available_models`, and `require_independent_review` (defaults to `true` for the `review` role). Independent review drops every pool whose model family matches the author, so a Claude author never gets a Claude or `antigravity-3p` Claude model as reviewer.
+- A static pool registry maps each pool to its T3 Code driver, provider instance, dispatchable models, and effort option. A pool of the same model family as the role's primary model must carry a recommended model: `antigravity-3p` no longer serves Fable roles. Other pools serve through their default model with reason `model_substituted`.
+- `swarm_split` now covers only role-eligible pools; `swarm_split_global` keeps the all-pool split when it differs.
+- Every route decision is stored in the new `route_decisions` table with the same 35-day retention as snapshots.
+
 ## 1.1.0
 
 - Added `pstack 0.9.185` role-based routing (`role`: `feature`, `refactoring`, `bug-fix`, `perf-issue`, `hillclimb`, `judgment`, `strongest-judgment`, `thermos`, `no-comments`, `swarm`, `arena`, `interrogate`, `review`, `research`, `general`) alongside backward-compatible `task_kind` and `urgency` across `annona_route` (MCP), `/api/route` (HTTP), and `annona route` (CLI).

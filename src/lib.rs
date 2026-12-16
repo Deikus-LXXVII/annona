@@ -1,3 +1,4 @@
+pub mod assignment;
 pub mod collectors;
 pub mod config;
 pub mod error;

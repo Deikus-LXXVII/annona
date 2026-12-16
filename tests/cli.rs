@@ -213,3 +213,34 @@ fn route_accepts_role_and_importance_flags() {
     assert_eq!(rejected.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("--role"));
 }
+
+#[test]
+fn route_prints_assignment_and_accepts_independence_flags() {
+    let directory = tempfile::tempdir().unwrap();
+    let route = run(
+        None,
+        &[
+            "route",
+            "--role",
+            "review",
+            "--author-family",
+            "claude",
+            "--available-models",
+            "grok-4.7, gemini-4-neon",
+            "--require-independent-review",
+            "true",
+            "--refresh",
+        ],
+        directory.path(),
+    );
+    assert!(route.status.success(), "{}", String::from_utf8_lossy(&route.stderr));
+    let body = stdout_json(&route);
+    let assignment = &body["assignment"];
+    assert!(assignment["route_id"].as_str().unwrap().starts_with("rt_"));
+    assert!(assignment["decision"].is_string());
+    assert!(assignment["stale"].is_boolean());
+    assert!(!assignment["target"]["model"].as_str().unwrap_or("").starts_with("claude-"));
+    let rejected = run(None, &["route", "--require-independent-review", "maybe"], directory.path());
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--require-independent-review"));
+}

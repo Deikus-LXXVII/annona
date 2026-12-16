@@ -49,6 +49,20 @@ create table if not exists latest_state(
     ts real not null,
     payload_json text not null
 );
+
+create table if not exists route_decisions(
+    route_id text primary key,
+    ts real not null,
+    role text not null,
+    task_kind text not null,
+    importance text not null,
+    decision text not null,
+    pool_id text,
+    model text,
+    author_family text,
+    reason text not null
+);
+create index if not exists idx_route_decisions_ts on route_decisions(ts desc);
 ";
 
 const FIVE_HOUR_MIN_SPAN_SECONDS: f64 = 300.0;
@@ -66,6 +80,19 @@ const HISTORY_COLUMNS: [&str; 11] = [
     "source",
     "cost_7d_usd",
 ];
+
+pub struct RouteDecisionRecord<'a> {
+    pub route_id: &'a str,
+    pub ts: f64,
+    pub role: &'a str,
+    pub task_kind: &'a str,
+    pub importance: &'a str,
+    pub decision: &'a str,
+    pub pool_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub author_family: Option<&'a str>,
+    pub reason: &'a str,
+}
 
 pub struct Store {
     db_path: PathBuf,
@@ -247,6 +274,58 @@ impl Store {
             connection.execute("delete from pool_snapshots where ts < ?", params![cutoff])?;
             Ok(())
         })
+    }
+
+    pub fn record_route_decision(&self, record: &RouteDecisionRecord) -> Result<()> {
+        let cutoff = record.ts - RETENTION_SECONDS;
+        self.immediate(|connection| {
+            connection.execute(
+                "insert into route_decisions(
+                     route_id, ts, role, task_kind, importance, decision,
+                     pool_id, model, author_family, reason
+                 ) values(?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    record.route_id,
+                    record.ts,
+                    record.role,
+                    record.task_kind,
+                    record.importance,
+                    record.decision,
+                    record.pool_id,
+                    record.model,
+                    record.author_family,
+                    record.reason,
+                ],
+            )?;
+            connection.execute("delete from route_decisions where ts < ?", params![cutoff])?;
+            Ok(())
+        })
+    }
+
+    pub fn load_route_decision(&self, route_id: &str) -> Result<Option<Value>> {
+        let connection = self.lock();
+        let entry = connection
+            .query_row(
+                "select route_id, ts, role, task_kind, importance, decision, pool_id, model, author_family, reason
+                 from route_decisions where route_id = ?",
+                params![route_id],
+                |row| {
+                    Ok(json!({
+                        "route_id": row.get::<_, String>(0)?,
+                        "ts": row.get::<_, f64>(1)?,
+                        "role": row.get::<_, String>(2)?,
+                        "task_kind": row.get::<_, String>(3)?,
+                        "importance": row.get::<_, String>(4)?,
+                        "decision": row.get::<_, String>(5)?,
+                        "pool_id": row.get::<_, Option<String>>(6)?,
+                        "model": row.get::<_, Option<String>>(7)?,
+                        "author_family": row.get::<_, Option<String>>(8)?,
+                        "reason": row.get::<_, String>(9)?,
+                    }))
+                },
+            )
+            .optional()?;
+        Ok(entry)
     }
 
     pub fn load_latest_overview(&self) -> Result<Option<Value>> {

@@ -27,19 +27,19 @@ pub fn default_collector() -> Arc<CollectorFn> {
 
 const FIVE_HOUR_BURN_WINDOW_MINUTES: f64 = 45.0;
 
-const CLAUDE_MODELS: [&str; 4] = [
+pub const CLAUDE_MODELS: [&str; 4] = [
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-fable-5-2",
     "claude-haiku-5-5",
 ];
-const GEMINI_MODELS: [&str; 4] = [
+pub const GEMINI_MODELS: [&str; 4] = [
     "gemini-4-neon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-pro-orchestrator-neon",
 ];
-const THIRD_PARTY_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-5-5"];
+pub const THIRD_PARTY_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-5-5"];
 
 fn slugify_group_name(name: &str) -> String {
     let lowered = name.to_lowercase();

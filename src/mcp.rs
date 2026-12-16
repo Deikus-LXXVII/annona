@@ -7,7 +7,8 @@ use crate::collectors::{default_collector, CollectorFn};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::ipc;
-use crate::pacing::{recommend_route_with_split, RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
+use crate::assignment::{route_with_assignment, AssignmentFilters};
+use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
 use crate::store::Store;
 use crate::util::{
     display_value, finite, now_ts, parse_iso_timestamp, scrub_text, truncate_chars, truthy,
@@ -69,7 +70,7 @@ pub fn tools() -> &'static Value {
             },
             {
                 "name": "annona_route",
-                "description": "Quality-first routing by pstack role and importance: recommend best pool, BURN/STANDARD/ECONOMY mode, subagent bounds, and cross-provider offload. High/critical tasks stay on the best-fit model/pool under tight limits; only routine (normal) work offloads.",
+                "description": "Quality-first routing by pstack role and importance. Returns a ready-to-dispatch `assignment` (decision dispatch|wait|unavailable, target pool/driver/model/options, skill, fallback, route_id) plus pool mode, subagent bounds, and cross-provider offload. High/critical tasks stay on the best-fit model/pool under tight limits; only routine (normal) work offloads. Pass author_family to exclude the author's own model family from review roles, and available_models to limit targets to models the caller can dispatch.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -77,6 +78,9 @@ pub fn tools() -> &'static Value {
                         "role": {"type": "string", "enum": PSTACK_ROLES},
                         "importance": {"type": "string", "enum": IMPORTANCE_LEVELS},
                         "urgency": {"type": "string", "enum": ["normal", "high"], "default": "normal"},
+                        "author_family": {"type": "string"},
+                        "available_models": {"type": "array", "items": {"type": "string"}},
+                        "require_independent_review": {"type": "boolean"},
                         "refresh": {"type": "boolean", "default": false},
                         "verbose": {"type": "boolean", "default": false}
                     },
@@ -273,6 +277,9 @@ pub fn compact_route(route: &Value) -> Value {
         out.insert(key.to_string(), route.get(key).cloned().unwrap_or(Value::Null));
     }
     out.insert("recommended".to_string(), recommended);
+    if let Some(assignment) = route.get("assignment").filter(|value| value.is_object()) {
+        out.insert("assignment".to_string(), assignment.clone());
+    }
     let flagged = |key: &str| route.get(key).is_some_and(truthy);
     if flagged("quality_hold") {
         out.insert("quality_hold".to_string(), Value::Bool(true));
@@ -302,6 +309,12 @@ pub fn compact_route(route: &Value) -> Value {
         .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
     {
         out.insert("swarm_split".to_string(), split.clone());
+    }
+    if let Some(global_split) = route
+        .get("swarm_split_global")
+        .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()) && route.get("swarm_split") != Some(*value))
+    {
+        out.insert("swarm_split_global".to_string(), global_split.clone());
     }
     if !alternatives.is_empty() {
         out.insert("alternatives".to_string(), Value::Array(alternatives));
@@ -364,6 +377,17 @@ fn validate_value(name: &str, value: &Value, spec: &Value) -> std::result::Resul
             };
             check_bounds(name, number, spec)?;
             Ok(Value::from(number))
+        }
+        Some("array") => {
+            let Some(items) = value.as_array() else {
+                return Err(format!("{name} must be array"));
+            };
+            let item_spec = spec.get("items").cloned().unwrap_or(Value::Null);
+            let cleaned: std::result::Result<Vec<Value>, String> = items
+                .iter()
+                .map(|item| validate_value(&format!("{name} item"), item, &item_spec))
+                .collect();
+            Ok(Value::Array(cleaned?))
         }
         Some("string") => {
             let Some(text) = value.as_str() else {
@@ -445,6 +469,17 @@ fn optional_text_argument<'a>(arguments: &'a Map<String, Value>, key: &str) -> O
     arguments.get(key).and_then(Value::as_str)
 }
 
+fn optional_text_list_argument(arguments: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    arguments.get(key).and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect()
+    })
+}
+
 fn current_overview(context: &McpContext, store: &Store, refresh: bool) -> Result<Value> {
     if !refresh {
         if let Some(cached) = store.load_latest_overview()? {
@@ -503,20 +538,24 @@ fn execute_tool(context: &McpContext, store: &Store, name: &str, arguments: &Map
         }
         "annona_route" => {
             let overview = current_overview(context, store, flag(arguments, "refresh"))?;
-            let no_pools = Vec::new();
-            let pools = overview
-                .get("pools")
-                .and_then(Value::as_array)
-                .unwrap_or(&no_pools);
-            let route = recommend_route_with_split(
-                pools,
+            let available_models = optional_text_list_argument(arguments, "available_models");
+            let route = route_with_assignment(
+                store,
+                &overview,
                 &RouteRequest {
                     task_kind: text_argument(arguments, "task_kind", "general"),
                     role: optional_text_argument(arguments, "role"),
                     urgency: text_argument(arguments, "urgency", "normal"),
                     importance: optional_text_argument(arguments, "importance"),
                 },
-            );
+                &AssignmentFilters {
+                    author_family: optional_text_argument(arguments, "author_family"),
+                    available_models: available_models.as_deref(),
+                    require_independent_review: arguments
+                        .get("require_independent_review")
+                        .and_then(Value::as_bool),
+                },
+            )?;
             Ok(if flag(arguments, "verbose") { route } else { compact_route(&route) })
         }
         "annona_history" => {
@@ -561,10 +600,19 @@ fn daemon_tool(context: &McpContext, name: &str, arguments: &Map<String, Value>)
                 ipc::encode_query_component(text_argument(arguments, "task_kind", "general")),
                 ipc::encode_query_component(text_argument(arguments, "urgency", "normal")),
             );
-            for key in ["role", "importance"] {
+            for key in ["role", "importance", "author_family"] {
                 if let Some(value) = optional_text_argument(arguments, key) {
                     target.push_str(&format!("&{key}={}", ipc::encode_query_component(value)));
                 }
+            }
+            if let Some(models) = optional_text_list_argument(arguments, "available_models") {
+                target.push_str(&format!(
+                    "&available_models={}",
+                    ipc::encode_query_component(&models.join(","))
+                ));
+            }
+            if let Some(required) = arguments.get("require_independent_review").and_then(Value::as_bool) {
+                target.push_str(&format!("&require_independent_review={required}"));
             }
             target.push_str(compact_suffix);
             ipc::get_json(&socket, &target)
