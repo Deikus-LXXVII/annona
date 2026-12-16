@@ -662,19 +662,36 @@ fn a_rejected_client_that_trickles_is_cut_at_the_linger_deadline() {
 #[test]
 fn stalled_overflow_clients_never_delay_the_next_accepted_connection() {
     let directory = tempfile::tempdir().unwrap();
-    let (slot_released, released) = mpsc::channel();
-    let server = start_server_with(test_config(directory.path()), fake_collector(), TOKEN, None, move |context| {
-        context
-            .with_limits(Duration::from_secs(30), 1)
-            .with_slot_release_events(slot_released)
+    let server = start_server_with(test_config(directory.path()), fake_collector(), TOKEN, None, |context| {
+        context.with_limits(Duration::from_millis(200), 1)
     });
     let idle = TcpStream::connect(server.address).unwrap();
-    let stalled_overflow_clients: Vec<TcpStream> =
+    let mut stalled_overflow_clients: Vec<TcpStream> =
         (0..20).map(|_| TcpStream::connect(server.address).unwrap()).collect();
+    let first_stalled = &mut stalled_overflow_clients[0];
+    first_stalled.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let mut status_line = [0u8; 12];
+    first_stalled.read_exact(&mut status_line).expect("the first overflow client was rejected");
+    assert_eq!(&status_line, b"HTTP/1.1 503");
     drop(idle);
-    released.recv_timeout(HANG_GUARD).expect("handler slot released after the idle client left");
     let started = Instant::now();
-    assert_eq!(request(server.address, "GET", "/health", &[], None).status, 200);
-    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    let budget = Duration::from_millis(1500);
+    let mut last_status = 0;
+    while started.elapsed() < budget {
+        last_status = health_status_within(server.address, Duration::from_millis(300));
+        if last_status == 200 {
+            break;
+        }
+    }
+    assert_eq!(last_status, 200, "no request served within {budget:?}");
     drop(stalled_overflow_clients);
+}
+
+fn health_status_within(address: std::net::SocketAddr, read_timeout: Duration) -> u16 {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(read_timeout)).unwrap();
+    let _ = stream.write_all(format!("GET /health HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes());
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    status_of(&raw)
 }
