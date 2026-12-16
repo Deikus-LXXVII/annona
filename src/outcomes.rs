@@ -1,13 +1,13 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::collectors::read_keychain_secret;
 use crate::config::Config;
-use crate::httpclient;
+use crate::httpclient::{self, HttpTimeouts};
 use crate::store::Store;
 use crate::util::{now_ts, round_to};
 
@@ -19,8 +19,10 @@ pub const WINDOW_DAYS: i64 = 30;
 pub const CACHE_KEY: &str = "tabularium_routing_outcomes";
 pub const ATTEMPT_KEY: &str = "tabularium_routing_attempt";
 pub const RETRY_BACKOFF_SECONDS: f64 = 900.0;
-pub const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(900);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+pub const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const FETCH_READ_TIMEOUT: Duration = Duration::from_secs(3);
+pub const FETCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 const TOKEN_KEYCHAIN_SERVICE: &str = "tabularium-token";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +159,7 @@ fn read_token() -> String {
     read_keychain_secret(TOKEN_KEYCHAIN_SERVICE)
 }
 
-pub fn fetch_routing_outcomes(config: &Config) -> Option<RoutingOutcomes> {
+pub fn fetch_routing_outcomes(config: &Config, timeouts: &HttpTimeouts) -> Option<RoutingOutcomes> {
     let base = config.tabularium_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return None;
@@ -169,7 +171,7 @@ pub fn fetch_routing_outcomes(config: &Config) -> Option<RoutingOutcomes> {
     if !token.is_empty() {
         headers.push(("Authorization", authorization.as_str()));
     }
-    let response = httpclient::get(&url, &headers, FETCH_TIMEOUT).ok()?;
+    let response = httpclient::get_within(&url, &headers, timeouts).ok()?;
     if !(200..300).contains(&response.status) {
         return None;
     }
@@ -177,31 +179,129 @@ pub fn fetch_routing_outcomes(config: &Config) -> Option<RoutingOutcomes> {
     RoutingOutcomes::from_payload(&payload)
 }
 
-pub fn refresh_if_stale(config: &Config, store: &Store, now: f64) -> bool {
-    if config.tabularium_url.trim().is_empty() {
-        return false;
+#[derive(Debug, Clone, Copy)]
+pub struct RefreshTimings {
+    pub check_interval: Duration,
+    pub retry_backoff: Duration,
+    pub fetch: HttpTimeouts,
+}
+
+impl Default for RefreshTimings {
+    fn default() -> Self {
+        Self {
+            check_interval: REFRESH_CHECK_INTERVAL,
+            retry_backoff: Duration::from_secs_f64(RETRY_BACKOFF_SECONDS),
+            fetch: HttpTimeouts {
+                connect: FETCH_CONNECT_TIMEOUT,
+                read: FETCH_READ_TIMEOUT,
+                total: FETCH_TOTAL_TIMEOUT,
+            },
+        }
     }
-    let cached_at = store.load_state(CACHE_KEY).ok().flatten().map(|(timestamp, _)| timestamp);
-    if cached_at.is_some_and(|timestamp| now - timestamp < CACHE_REFRESH_SECONDS) {
-        return false;
+}
+
+pub trait Clock: Send + Sync {
+    fn wall_seconds(&self) -> f64;
+    fn monotonic(&self) -> Duration;
+}
+
+pub struct SystemClock {
+    origin: Instant,
+}
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self { origin: Instant::now() }
     }
-    let last_attempt = store.load_state(ATTEMPT_KEY).ok().flatten().map(|(timestamp, _)| timestamp);
-    if last_attempt.is_some_and(|timestamp| now - timestamp < RETRY_BACKOFF_SECONDS) {
-        return false;
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
     }
+}
+
+impl Clock for SystemClock {
+    fn wall_seconds(&self) -> f64 {
+        now_ts()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+fn cached_outcomes(store: &Store) -> Option<(f64, RoutingOutcomes)> {
+    let (timestamp, payload) = store.load_state(CACHE_KEY).ok().flatten()?;
+    RoutingOutcomes::from_payload(&payload).map(|outcomes| (timestamp, outcomes))
+}
+
+fn cache_is_fresh(store: &Store, now: f64) -> bool {
+    cached_outcomes(store).is_some_and(|(timestamp, _)| now - timestamp < CACHE_REFRESH_SECONDS)
+}
+
+fn attempt_refresh(config: &Config, store: &Store, timeouts: &HttpTimeouts, now: f64) -> bool {
     let _ = store.save_state(ATTEMPT_KEY, now, &json!({}));
-    let Some(fetched) = fetch_routing_outcomes(config) else {
+    let Some(fetched) = fetch_routing_outcomes(config, timeouts) else {
         return false;
     };
     store.save_state(CACHE_KEY, now, &fetched.to_payload()).is_ok()
 }
 
-pub fn load_cached(store: &Store, now: f64) -> Option<RoutingOutcomes> {
-    let (timestamp, payload) = store.load_state(CACHE_KEY).ok().flatten()?;
-    if now - timestamp > CACHE_MAX_AGE_SECONDS {
-        return None;
+fn persisted_attempt_age(store: &Store, now: f64) -> Option<f64> {
+    store
+        .load_state(ATTEMPT_KEY)
+        .ok()
+        .flatten()
+        .map(|(timestamp, _)| now - timestamp)
+}
+
+pub fn refresh_if_stale(config: &Config, store: &Store, now: f64) -> bool {
+    if config.tabularium_url.trim().is_empty() || cache_is_fresh(store, now) {
+        return false;
     }
-    RoutingOutcomes::from_payload(&payload)
+    if persisted_attempt_age(store, now).is_some_and(|age| age < RETRY_BACKOFF_SECONDS) {
+        return false;
+    }
+    attempt_refresh(config, store, &RefreshTimings::default().fetch, now)
+}
+
+pub fn load_cached(store: &Store, now: f64) -> Option<RoutingOutcomes> {
+    let (timestamp, outcomes) = cached_outcomes(store)?;
+    (now - timestamp <= CACHE_MAX_AGE_SECONDS).then_some(outcomes)
+}
+
+pub struct RefreshCycle {
+    config: Config,
+    store: Arc<Store>,
+    clock: Arc<dyn Clock>,
+    timings: RefreshTimings,
+    retry_blocked_until: Option<Duration>,
+}
+
+impl RefreshCycle {
+    pub fn new(config: Config, store: Arc<Store>, clock: Arc<dyn Clock>, timings: RefreshTimings) -> Self {
+        let retry_blocked_until = persisted_attempt_age(&store, clock.wall_seconds())
+            .filter(|age| (0.0..RETRY_BACKOFF_SECONDS).contains(age))
+            .map(|age| clock.monotonic() + timings.retry_backoff.saturating_sub(Duration::from_secs_f64(age)));
+        Self { config, store, clock, timings, retry_blocked_until }
+    }
+
+    pub fn run_once(&mut self) -> bool {
+        if self.config.tabularium_url.trim().is_empty() {
+            return false;
+        }
+        let wall_now = self.clock.wall_seconds();
+        if cache_is_fresh(&self.store, wall_now) {
+            return false;
+        }
+        let monotonic_now = self.clock.monotonic();
+        if self.retry_blocked_until.is_some_and(|until| monotonic_now < until) {
+            return false;
+        }
+        self.retry_blocked_until = Some(monotonic_now + self.timings.retry_backoff);
+        attempt_refresh(&self.config, &self.store, &self.timings.fetch, wall_now)
+    }
 }
 
 pub struct OutcomeRefresher {
@@ -211,6 +311,15 @@ pub struct OutcomeRefresher {
 
 impl OutcomeRefresher {
     pub fn start(config: Config, store: Arc<Store>) -> Option<Self> {
+        Self::start_with(config, store, Arc::new(SystemClock::new()), RefreshTimings::default())
+    }
+
+    pub fn start_with(
+        config: Config,
+        store: Arc<Store>,
+        clock: Arc<dyn Clock>,
+        timings: RefreshTimings,
+    ) -> Option<Self> {
         if config.tabularium_url.trim().is_empty() {
             return None;
         }
@@ -220,11 +329,15 @@ impl OutcomeRefresher {
             .name("annona-outcomes".to_string())
             .spawn(move || {
                 let (flag, condvar) = &*loop_signal;
+                let mut cycle = RefreshCycle::new(config, store, clock, timings);
                 loop {
-                    let _ = catch_unwind(AssertUnwindSafe(|| refresh_if_stale(&config, &store, now_ts())));
+                    if *flag.lock().unwrap_or_else(PoisonError::into_inner) {
+                        return;
+                    }
+                    let _ = catch_unwind(AssertUnwindSafe(|| cycle.run_once()));
                     let guard = flag.lock().unwrap_or_else(PoisonError::into_inner);
                     let (stopped, _) = condvar
-                        .wait_timeout_while(guard, REFRESH_CHECK_INTERVAL, |stopped| !*stopped)
+                        .wait_timeout_while(guard, timings.check_interval, |stopped| !*stopped)
                         .unwrap_or_else(PoisonError::into_inner);
                     if *stopped {
                         return;
@@ -239,7 +352,16 @@ impl OutcomeRefresher {
         let (flag, condvar) = &*self.stop_signal;
         *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
         condvar.notify_all();
-        self.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for OutcomeRefresher {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

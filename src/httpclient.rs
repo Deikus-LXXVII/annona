@@ -1,5 +1,5 @@
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 const MAX_REDIRECTS: usize = 10;
@@ -8,6 +8,19 @@ const MAX_REDIRECTS: usize = 10;
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpTimeouts {
+    pub connect: Duration,
+    pub read: Duration,
+    pub total: Duration,
+}
+
+impl HttpTimeouts {
+    pub fn uniform(timeout: Duration) -> Self {
+        Self { connect: timeout, read: timeout, total: timeout }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,9 +90,12 @@ fn install_tls_provider() {
     });
 }
 
-fn build_agent(timeout: Duration) -> ureq::Agent {
+fn build_agent(timeouts: &HttpTimeouts, remaining: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
+        .timeout_global(Some(remaining))
+        .timeout_connect(Some(timeouts.connect.min(remaining)))
+        .timeout_recv_response(Some(timeouts.read.min(remaining)))
+        .timeout_recv_body(Some(timeouts.read.min(remaining)))
         .max_redirects(0)
         .http_status_as_error(false)
         .build()
@@ -91,16 +107,29 @@ pub fn get(
     headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
+    get_within(url, headers, &HttpTimeouts::uniform(timeout))
+}
+
+pub fn get_within(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeouts: &HttpTimeouts,
+) -> Result<HttpResponse, String> {
     if url.starts_with("https://") {
         install_tls_provider();
     }
-    let agent = build_agent(timeout);
+    let started = Instant::now();
     let mut current_url = url.to_string();
     let mut current_headers: Vec<(String, String)> = headers
         .iter()
         .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
         .collect();
     for _ in 0..=MAX_REDIRECTS {
+        let remaining = timeouts.total.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err("request timed out".to_string());
+        }
+        let agent = build_agent(timeouts, remaining);
         let mut request = agent.get(&current_url);
         for (name, value) in &current_headers {
             request = request.header(name.as_str(), value.as_str());
