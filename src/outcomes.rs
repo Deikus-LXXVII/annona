@@ -282,8 +282,8 @@ pub struct RefreshCycle {
 impl RefreshCycle {
     pub fn new(config: Config, store: Arc<Store>, clock: Arc<dyn Clock>, timings: RefreshTimings) -> Self {
         let retry_blocked_until = persisted_attempt_age(&store, clock.wall_seconds())
-            .filter(|age| (0.0..RETRY_BACKOFF_SECONDS).contains(age))
-            .map(|age| clock.monotonic() + timings.retry_backoff.saturating_sub(Duration::from_secs_f64(age)));
+            .filter(|age| (0.0..timings.retry_backoff.as_secs_f64()).contains(age))
+            .map(|age| clock.monotonic().saturating_add(timings.retry_backoff.saturating_sub(Duration::from_secs_f64(age))));
         Self { config, store, clock, timings, retry_blocked_until }
     }
 
@@ -299,7 +299,7 @@ impl RefreshCycle {
         if self.retry_blocked_until.is_some_and(|until| monotonic_now < until) {
             return false;
         }
-        self.retry_blocked_until = Some(monotonic_now + self.timings.retry_backoff);
+        self.retry_blocked_until = Some(monotonic_now.saturating_add(self.timings.retry_backoff));
         attempt_refresh(&self.config, &self.store, &self.timings.fetch, wall_now)
     }
 }
@@ -352,9 +352,9 @@ impl OutcomeRefresher {
         let (flag, condvar) = &*self.stop_signal;
         *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
         condvar.notify_all();
-        let worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(worker) = worker {
-            let _ = worker.join();
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
         }
     }
 }

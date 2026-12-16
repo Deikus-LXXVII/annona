@@ -854,6 +854,28 @@ fn a_restarted_refresher_honours_the_persisted_attempt_on_the_monotonic_clock() 
 }
 
 #[test]
+fn a_restarted_refresher_seeds_from_its_own_configured_backoff() {
+    std::env::set_var("TABULARIUM_TOKEN", SECRET_TOKEN);
+    let server_error = spawn_tabularium(500, json!({}));
+    let (directory, store) = open_shared_store();
+    let clock = ManualClock::new(NOW);
+    store.save_state(ATTEMPT_KEY, NOW - 1000.0, &json!({})).unwrap();
+    let clock_handle: Arc<dyn Clock> = clock.clone();
+    let timings = RefreshTimings { retry_backoff: Duration::from_secs(1800), ..RefreshTimings::default() };
+    let mut cycle =
+        RefreshCycle::new(config_for(directory.path(), &server_error.base_url), Arc::clone(&store), clock_handle, timings);
+
+    cycle.run_once();
+    assert_eq!(server_error.requests.load(Ordering::SeqCst), 0);
+    clock.advance(Duration::from_secs(799));
+    cycle.run_once();
+    assert_eq!(server_error.requests.load(Ordering::SeqCst), 0);
+    clock.advance(Duration::from_secs(1));
+    cycle.run_once();
+    assert_eq!(server_error.requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn successful_refresh_is_not_repeated_while_the_cache_is_fresh() {
     std::env::set_var("TABULARIUM_TOKEN", SECRET_TOKEN);
     let server = spawn_tabularium(200, json!({"since_days": 30, "groups": grok_vs_gemini(8, 18)}));
