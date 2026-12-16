@@ -18,6 +18,8 @@
 - Every route decision is stored in the new `route_decisions` table with the same 35-day retention as snapshots.
 - `routing_guidance` for a quality hold with an unknown reset now says `recovery time unknown` instead of `0s until recovery`.
 - Daemon requests: a `POST` whose `Content-Length` exceeds the route limit gets `400` at once without reading the body. The earlier drain let a client hold a handler thread for 30 s per read; now the daemon sends the reply, closes its write side, and discards at most 4 MiB for at most 0.5 s so the client still sees the `400` instead of a connection reset. The whole request head and body must arrive within 10 seconds, else `408`. At most 64 connections are handled at once; more get `503`.
+- The trusted Unix socket has its own pool of 64 handlers, so idle TCP clients can no longer make local `annona-mcp` calls get `503`. A configured request deadline above 30 s is no longer cut at 30 s: a timed-out read answers `408` only after the deadline has passed. After a `400` the daemon waits for the client's unread body only when body bytes remain, and discards at most the declared length. `annona serve --port 0` now prints the port it bound.
+- A `high` or `critical` role that is not a review role, with `require_independent_review` on and an `author_family` that matches its only allowed family, now reports `independent_review_excludes_all` instead of `primary_model_unavailable`.
 
 ## 1.1.0
 

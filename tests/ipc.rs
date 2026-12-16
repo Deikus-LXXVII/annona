@@ -10,7 +10,7 @@ use annona::ipc::{encode_query_component, get_json, post_json};
 use annona::mcp::{handle_request, McpContext};
 use annona::store::Store;
 use serde_json::{json, Value};
-use support::{fake_collector, scenario_collector, start_server, test_config, TestServer};
+use support::{fake_collector, scenario_collector, start_server, start_server_with, test_config, TestServer};
 
 struct SocketServer {
     _server: TestServer,
@@ -38,9 +38,18 @@ fn start_socket_server_with(
     token: &str,
     collector: Arc<annona::collectors::CollectorFn>,
 ) -> SocketServer {
+    start_socket_server_configured(directory, token, collector, |context| context)
+}
+
+fn start_socket_server_configured(
+    directory: &std::path::Path,
+    token: &str,
+    collector: Arc<annona::collectors::CollectorFn>,
+    configure: impl FnOnce(annona::daemon::ServerContext) -> annona::daemon::ServerContext,
+) -> SocketServer {
     let config = test_config(directory);
     let path = config.socket_path();
-    let server = start_server(config, collector, token, None);
+    let server = start_server_with(config, collector, token, None, configure);
     let listener = bind_unix_socket(&path).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let context = Arc::clone(&server.context);
@@ -76,6 +85,38 @@ fn socket_is_private_and_skips_token_and_host_checks() {
         .unwrap();
     assert_eq!(route["task_kind"], "code");
     assert!(route["swarm_split"].is_object());
+}
+
+#[test]
+fn the_trusted_socket_keeps_serving_when_remote_clients_fill_the_tcp_handler_cap() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_socket_server_configured(directory.path(), "secret-token", fake_collector(), |context| {
+        context.with_limits(std::time::Duration::from_secs(30), 2)
+    });
+    let address = server._server.address;
+    let idle_remote_clients: Vec<std::net::TcpStream> =
+        (0..2).map(|_| std::net::TcpStream::connect(address).unwrap()).collect();
+    let mut overflow = std::net::TcpStream::connect(address).unwrap();
+    overflow.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut overflow, &mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
+
+    let overview = get_json(&server.path, "/api/status").unwrap().expect("daemon answers");
+    assert!(overview["pools"].is_array());
+    drop(idle_remote_clients);
+}
+
+#[test]
+fn the_trusted_socket_has_its_own_handler_cap() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_socket_server_configured(directory.path(), "", fake_collector(), |context| {
+        context.with_local_connection_limit(1)
+    });
+    let idle_local_client = std::os::unix::net::UnixStream::connect(&server.path).unwrap();
+    let error = get_json(&server.path, "/api/status").unwrap_err();
+    assert!(error.describe().contains("HTTP 503"), "{}", error.describe());
+    drop(idle_local_client);
 }
 
 #[test]

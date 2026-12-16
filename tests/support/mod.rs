@@ -2,14 +2,14 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use annona::collectors::CollectorFn;
 use annona::config::Config;
-use annona::daemon::{serve, PollLoop, ServerContext};
+use annona::daemon::{serve, ClientStream, Clock, PollLoop, ServerContext};
 use annona::pacing::{evaluate_pool_pacing, PacingInput};
 use annona::store::Store;
 use annona::util::now_ts;
@@ -194,9 +194,21 @@ pub fn start_server_with_limits(
     allowed_hosts: Option<&[String]>,
     limits: Option<(Duration, usize)>,
 ) -> TestServer {
+    start_server_with(config, collector, token, allowed_hosts, |context| match limits {
+        Some((request_read_deadline, max_connections)) => context.with_limits(request_read_deadline, max_connections),
+        None => context,
+    })
+}
+
+pub fn build_context(
+    config: Config,
+    collector: Arc<CollectorFn>,
+    token: &str,
+    allowed_hosts: Option<&[String]>,
+) -> (ServerContext, Arc<Store>) {
     let store = Arc::new(Store::open(&config.db_path()).unwrap());
     let poller = PollLoop::new(config.clone(), Arc::clone(&store), collector);
-    let mut context = ServerContext::new(
+    let context = ServerContext::new(
         config,
         Arc::clone(&store),
         poller,
@@ -204,10 +216,18 @@ pub fn start_server_with_limits(
         token.to_string(),
         allowed_hosts,
     );
-    if let Some((request_read_deadline, max_connections)) = limits {
-        context = context.with_limits(request_read_deadline, max_connections);
-    }
-    let context = Arc::new(context);
+    (context, store)
+}
+
+pub fn start_server_with(
+    config: Config,
+    collector: Arc<CollectorFn>,
+    token: &str,
+    allowed_hosts: Option<&[String]>,
+    configure: impl FnOnce(ServerContext) -> ServerContext,
+) -> TestServer {
+    let (context, store) = build_context(config, collector, token, allowed_hosts);
+    let context = Arc::new(configure(context));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -283,4 +303,87 @@ pub fn request(
         text.push_str(body);
     }
     send_raw(address, &text)
+}
+
+pub struct ManualClock {
+    origin: Instant,
+    elapsed_nanos: AtomicU64,
+}
+
+impl ManualClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { origin: Instant::now(), elapsed_nanos: AtomicU64::new(0) })
+    }
+
+    pub fn advance(&self, step: Duration) {
+        self.elapsed_nanos.fetch_add(step.as_nanos() as u64, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        self.origin + Duration::from_nanos(self.elapsed_nanos.load(Ordering::SeqCst))
+    }
+}
+
+type ReadScript = Box<dyn FnMut(&mut [u8]) -> std::io::Result<usize> + Send>;
+
+pub struct ScriptedStream {
+    script: Arc<Mutex<ReadScript>>,
+    written: Arc<Mutex<Vec<u8>>>,
+}
+
+impl ScriptedStream {
+    pub fn new(
+        script: impl FnMut(&mut [u8]) -> std::io::Result<usize> + Send + 'static,
+    ) -> (Self, Arc<Mutex<Vec<u8>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let stream = Self { script: Arc::new(Mutex::new(Box::new(script))), written: Arc::clone(&written) };
+        (stream, written)
+    }
+}
+
+impl Read for ScriptedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        (self.script.lock().unwrap())(buffer)
+    }
+}
+
+impl Write for ScriptedStream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.written.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ClientStream for ScriptedStream {
+    const TRUSTED_LOCAL: bool = false;
+
+    fn duplicate(&self) -> std::io::Result<Self> {
+        Ok(Self { script: Arc::clone(&self.script), written: Arc::clone(&self.written) })
+    }
+
+    fn apply_timeouts(&self, _timeout: Duration) {}
+
+    fn set_read_wait(&self, _wait: Duration) {}
+
+    fn finish_writing(&self) {}
+
+    fn peer_label(&self) -> String {
+        "scripted".to_string()
+    }
+}
+
+pub fn copy_into(buffer: &mut [u8], bytes: &[u8]) -> usize {
+    buffer[..bytes.len()].copy_from_slice(bytes);
+    bytes.len()
+}
+
+pub fn status_line(written: &Arc<Mutex<Vec<u8>>>) -> String {
+    let bytes = written.lock().unwrap();
+    String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").to_string()
 }

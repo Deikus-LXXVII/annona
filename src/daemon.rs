@@ -6,6 +6,7 @@ use std::path::Path;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,6 +41,18 @@ const REJECTED_BODY_LINGER: Duration = Duration::from_millis(500);
 const REJECTED_BODY_LINGER_BYTES: u64 = 4 * 1024 * 1024;
 pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+pub struct MonotonicClock;
+
+impl Clock for MonotonicClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
 
 pub enum PollOutcome {
     Overview(Value),
@@ -185,8 +198,21 @@ pub struct ServerContext {
     valid_hosts: HashSet<String>,
     wildcard_bound: bool,
     request_read_deadline: Duration,
-    max_connections: usize,
-    active_connections: AtomicUsize,
+    clock: Arc<dyn Clock>,
+    remote_connections: ConnectionPool,
+    local_connections: ConnectionPool,
+    slot_release_events: Option<Sender<()>>,
+}
+
+struct ConnectionPool {
+    limit: usize,
+    active: AtomicUsize,
+}
+
+impl ConnectionPool {
+    fn new(limit: usize) -> Self {
+        Self { limit, active: AtomicUsize::new(0) }
+    }
 }
 
 impl ServerContext {
@@ -213,52 +239,88 @@ impl ServerContext {
             valid_hosts,
             wildcard_bound,
             request_read_deadline: REQUEST_READ_DEADLINE,
-            max_connections: MAX_CONCURRENT_CONNECTIONS,
-            active_connections: AtomicUsize::new(0),
+            clock: Arc::new(MonotonicClock),
+            remote_connections: ConnectionPool::new(MAX_CONCURRENT_CONNECTIONS),
+            local_connections: ConnectionPool::new(MAX_CONCURRENT_CONNECTIONS),
+            slot_release_events: None,
         }
     }
 
-    pub fn with_limits(mut self, request_read_deadline: Duration, max_connections: usize) -> Self {
+    pub fn with_limits(mut self, request_read_deadline: Duration, max_remote_connections: usize) -> Self {
         self.request_read_deadline = request_read_deadline;
-        self.max_connections = max_connections;
+        self.remote_connections = ConnectionPool::new(max_remote_connections);
         self
+    }
+
+    pub fn with_local_connection_limit(mut self, max_local_connections: usize) -> Self {
+        self.local_connections = ConnectionPool::new(max_local_connections);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_slot_release_events(mut self, events: Sender<()>) -> Self {
+        self.slot_release_events = Some(events);
+        self
+    }
+
+    fn pool_for(&self, trusted_local: bool) -> &ConnectionPool {
+        if trusted_local {
+            &self.local_connections
+        } else {
+            &self.remote_connections
+        }
     }
 }
 
 struct ConnectionSlot {
     context: Arc<ServerContext>,
+    trusted_local: bool,
 }
 
 impl ConnectionSlot {
-    fn acquire(context: &Arc<ServerContext>) -> Option<Self> {
-        let previous = context.active_connections.fetch_add(1, Ordering::SeqCst);
-        if previous >= context.max_connections {
-            context.active_connections.fetch_sub(1, Ordering::SeqCst);
+    fn acquire(context: &Arc<ServerContext>, trusted_local: bool) -> Option<Self> {
+        let pool = context.pool_for(trusted_local);
+        let previous = pool.active.fetch_add(1, Ordering::SeqCst);
+        if previous >= pool.limit {
+            pool.active.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(Self { context: Arc::clone(context) })
+        Some(Self { context: Arc::clone(context), trusted_local })
     }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.context.active_connections.fetch_sub(1, Ordering::SeqCst);
+        self.context.pool_for(self.trusted_local).active.fetch_sub(1, Ordering::SeqCst);
+        if let Some(events) = &self.context.slot_release_events {
+            let _ = events.send(());
+        }
     }
 }
 
 struct DeadlineReader<S> {
     stream: S,
     deadline: Instant,
+    clock: Arc<dyn Clock>,
 }
 
 impl<S: ClientStream> Read for DeadlineReader<S> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request read deadline exceeded"));
+        loop {
+            let remaining = self.deadline.saturating_duration_since(self.clock.now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request read deadline exceeded"));
+            }
+            self.stream.set_read_wait(remaining.min(CONNECTION_TIMEOUT));
+            match self.stream.read(buffer) {
+                Err(error) if is_timeout(&error) => continue,
+                outcome => return outcome,
+            }
         }
-        self.stream.set_read_wait(remaining.min(CONNECTION_TIMEOUT));
-        self.stream.read(buffer)
     }
 }
 
@@ -321,6 +383,7 @@ pub struct Request<R> {
     headers: Vec<(String, String)>,
     reader: R,
     trusted_local: bool,
+    body_bytes_read: u64,
 }
 
 impl<R> Request<R> {
@@ -329,6 +392,14 @@ impl<R> Request<R> {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    fn unread_body_bytes(&self) -> u64 {
+        let declared = self
+            .header("content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        declared.saturating_sub(self.body_bytes_read)
     }
 
     fn query_has(&self, name: &str) -> bool {
@@ -436,6 +507,7 @@ fn parse_request<R: BufRead>(mut reader: R) -> std::result::Result<(Request<R>, 
         headers,
         reader,
         trusted_local: false,
+        body_bytes_read: 0,
     };
     Ok((request, request_line))
 }
@@ -688,18 +760,15 @@ fn read_json_body<R: Read>(request: &mut Request<R>) -> std::result::Result<Valu
         return Ok(json!({}));
     }
     let mut body = Vec::new();
-    request
-        .reader
-        .by_ref()
-        .take(length as u64)
-        .read_to_end(&mut body)
-        .map_err(|error| {
-            if is_timeout(&error) {
-                error_response(408, "request timed out")
-            } else {
-                bad_request(&error.to_string())
-            }
-        })?;
+    let read_outcome = request.reader.by_ref().take(length as u64).read_to_end(&mut body);
+    request.body_bytes_read = body.len() as u64;
+    read_outcome.map_err(|error| {
+        if is_timeout(&error) {
+            error_response(408, "request timed out")
+        } else {
+            bad_request(&error.to_string())
+        }
+    })?;
     let text = String::from_utf8(body).map_err(|error| bad_request(&error.to_string()))?;
     let data: Value = serde_json::from_str(&text).map_err(|error| bad_request(&error.to_string()))?;
     if data.is_object() {
@@ -983,15 +1052,22 @@ fn dispatch<S: ClientStream>(
     }
 }
 
-fn discard_unread_body<S: ClientStream>(request: &mut Request<BufReader<DeadlineReader<S>>>) {
-    request.reader.get_mut().deadline = Instant::now() + REJECTED_BODY_LINGER;
+fn discard_unread_body<S: ClientStream>(
+    context: &ServerContext,
+    request: &mut Request<BufReader<DeadlineReader<S>>>,
+) {
+    let unread = request.unread_body_bytes();
+    if unread == 0 {
+        return;
+    }
+    request.reader.get_mut().deadline = context.clock.now() + REJECTED_BODY_LINGER;
     let _ = std::io::copy(
-        &mut request.reader.by_ref().take(REJECTED_BODY_LINGER_BYTES),
+        &mut request.reader.by_ref().take(unread.min(REJECTED_BODY_LINGER_BYTES)),
         &mut std::io::sink(),
     );
 }
 
-fn handle_connection<S: ClientStream>(stream: S, context: &ServerContext) {
+pub fn handle_connection<S: ClientStream>(stream: S, context: &ServerContext) {
     stream.apply_timeouts(CONNECTION_TIMEOUT);
     let peer = stream.peer_label();
     let Ok(mut writer) = stream.duplicate() else {
@@ -999,7 +1075,8 @@ fn handle_connection<S: ClientStream>(stream: S, context: &ServerContext) {
     };
     let reader = BufReader::new(DeadlineReader {
         stream,
-        deadline: Instant::now() + context.request_read_deadline,
+        deadline: context.clock.now() + context.request_read_deadline,
+        clock: Arc::clone(&context.clock),
     });
     match parse_request(reader) {
         Ok((mut request, request_line)) => {
@@ -1009,7 +1086,7 @@ fn handle_connection<S: ClientStream>(stream: S, context: &ServerContext) {
             log_request(&peer, &request_line, response.status);
             if request.method == "POST" && response.status == 400 {
                 writer.finish_writing();
-                discard_unread_body(&mut request);
+                discard_unread_body(context, &mut request);
             }
         }
         Err(ParseFailure::Reply(status, message)) => {
@@ -1031,7 +1108,7 @@ fn accept_loop<S: ClientStream>(
         let Ok(mut stream) = incoming else {
             continue;
         };
-        let Some(slot) = ConnectionSlot::acquire(&context) else {
+        let Some(slot) = ConnectionSlot::acquire(&context, S::TRUSTED_LOCAL) else {
             stream.apply_timeouts(REJECTION_WRITE_TIMEOUT);
             write_response(&mut stream, &error_response(503, "too many connections"));
             continue;
@@ -1198,11 +1275,13 @@ pub fn run_daemon(config: Config) -> i32 {
     poller.start();
     let bound_list: Vec<String> = hosts
         .iter()
-        .map(|host| {
+        .zip(&listeners)
+        .map(|(host, listener)| {
+            let port = listener.local_addr().map_or(config.bind_port, |address| address.port());
             if host.contains(':') {
-                format!("http://[{host}]:{}", config.bind_port)
+                format!("http://[{host}]:{port}")
             } else {
-                format!("http://{host}:{}", config.bind_port)
+                format!("http://{host}:{port}")
             }
         })
         .collect();

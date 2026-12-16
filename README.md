@@ -57,7 +57,7 @@ annona serve
 
 Non-loopback binds refuse to start without `ANNONA_TOKEN` (unless `ANNONA_ALLOW_UNAUTH_REMOTE=1` is set). On macOS, `ANNONA_USE_KEYCHAIN=1` reads the token from the Keychain item `annona-token`. `ANNONA_HOST` accepts a comma-separated list of IPv4 and IPv6 addresses, and `ANNONA_PORT` defaults to `8766`.
 
-The daemon bounds slow or hostile clients. A request head plus body must arrive within 10 seconds in total (not per read); a slower client gets `408` and the connection closes. A `POST` whose `Content-Length` exceeds the route limit (16 KiB, or the worst-case plan size for `/api/plan`) gets `400` immediately without reading the body. After the reply the daemon closes its write side and discards at most 4 MiB for at most 0.5 seconds, so the client still receives the `400` instead of a connection reset. At most 64 connections are handled at once; more get `503` and close.
+The daemon bounds slow or hostile clients. A request head plus body must arrive within 10 seconds in total (not per read); a slower client gets `408` and the connection closes. A `POST` whose `Content-Length` exceeds the route limit (16 KiB, or the worst-case plan size for `/api/plan`) gets `400` immediately without reading the body. After the reply the daemon closes its write side and discards at most 4 MiB for at most 0.5 seconds, so the client still receives the `400` instead of a connection reset. At most 64 TCP connections are handled at once; more get `503` and close. The Unix socket has its own 64 handlers, so TCP clients cannot starve local `annona-mcp` calls. The daemon waits for unread body bytes only when some remain, and discards at most the declared length.
 
 ## pstack roles and quality-first routing
 

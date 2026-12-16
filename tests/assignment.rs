@@ -1085,6 +1085,27 @@ fn critical_bug_fix_with_independent_review_and_only_a_routine_gemini_model_is_u
 }
 
 #[test]
+fn quality_bug_fix_whose_only_family_is_the_author_family_reports_the_independence_exclusion() {
+    let (_directory, store) = open_store();
+    let filters = AssignmentFilters {
+        author_family: Some("claude"),
+        available_models: None,
+        require_independent_review: Some(true),
+    };
+    for importance in ["high", "critical"] {
+        let result = route(&store, &all_surge(), "bug-fix", Some(importance), &filters);
+        let assignment = &result["assignment"];
+        assert_eq!(assignment["decision"], "unavailable", "{importance}");
+        assert_eq!(assignment["reason"], "independent_review_excludes_all", "{importance}");
+        assert!(assignment["target"].is_null(), "{importance}");
+    }
+    let other_author = AssignmentFilters { author_family: Some("gemini"), ..filters };
+    let dispatched = route(&store, &all_surge(), "bug-fix", Some("critical"), &other_author);
+    assert_eq!(dispatched["assignment"]["decision"], "dispatch");
+    assert_eq!(dispatched["assignment"]["target"]["pool_id"], "claude");
+}
+
+#[test]
 fn swarm_and_general_high_importance_dispatch_only_models_their_role_recommends() {
     let (_directory, store) = open_store();
     let grok_only = only_models(&["grok-4.7"]);

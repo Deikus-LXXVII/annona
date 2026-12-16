@@ -1,21 +1,22 @@
 mod support;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use annona::daemon::{parse_hosts, parse_query, PollOutcome};
+use annona::daemon::{handle_connection, parse_hosts, parse_query, Clock, PollOutcome};
 use annona::error::Error;
 use annona::store::Store;
 use serde_json::{json, Value};
 use support::{
-    fake_collector, fake_overview, request, scenario_collector, send_raw, start_server, start_server_with_limits,
-    test_config,
+    build_context, copy_into, fake_collector, fake_overview, request, scenario_collector, send_raw, start_server,
+    start_server_with, start_server_with_limits, status_line, test_config, ManualClock, ScriptedStream,
 };
 
 const TOKEN: &str = "secret-tok";
+const HANG_GUARD: Duration = Duration::from_secs(10);
 
 fn authorized() -> Vec<(&'static str, &'static str)> {
     vec![("Authorization", "Bearer secret-tok"), ("Content-Type", "application/json")]
@@ -363,27 +364,6 @@ fn status_of(raw: &[u8]) -> u16 {
         .unwrap_or(0)
 }
 
-fn drip_feed(address: SocketAddr, prefix: &str, interval: Duration, patience: Duration) -> (u16, Duration) {
-    let mut stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(patience)).unwrap();
-    stream.write_all(prefix.as_bytes()).unwrap();
-    let mut writer = stream.try_clone().unwrap();
-    let finished = Arc::new(AtomicBool::new(false));
-    let writer_finished = Arc::clone(&finished);
-    let feeder = std::thread::spawn(move || {
-        while !writer_finished.load(Ordering::SeqCst) && writer.write_all(b"x").is_ok() {
-            std::thread::sleep(interval);
-        }
-    });
-    let started = Instant::now();
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let elapsed = started.elapsed();
-    finished.store(true, Ordering::SeqCst);
-    feeder.join().unwrap();
-    (status_of(&raw), elapsed)
-}
-
 #[test]
 fn header_only_oversized_post_is_rejected_at_once_without_reading_the_body() {
     let (_directory, server) = secured_server();
@@ -403,97 +383,190 @@ fn header_only_oversized_post_is_rejected_at_once_without_reading_the_body() {
     }
 }
 
+const DRIP_STEP: Duration = Duration::from_millis(300);
+
+fn scripted_context(
+    directory: &std::path::Path,
+    request_read_deadline: Duration,
+    clock: &Arc<ManualClock>,
+) -> annona::daemon::ServerContext {
+    let (context, _store) = build_context(test_config(directory), fake_collector(), TOKEN, None);
+    context
+        .with_limits(request_read_deadline, 64)
+        .with_clock(Arc::clone(clock) as Arc<dyn Clock>)
+}
+
+fn drip_fed_connection(prefix: &'static str) -> (String, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new();
+    let context = scripted_context(directory.path(), Duration::from_millis(800), &clock);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let script_reads = Arc::clone(&reads);
+    let script_clock = Arc::clone(&clock);
+    let mut prefix_pending = true;
+    let (stream, written) = ScriptedStream::new(move |buffer| {
+        script_reads.fetch_add(1, Ordering::SeqCst);
+        script_clock.advance(DRIP_STEP);
+        if std::mem::take(&mut prefix_pending) {
+            return Ok(copy_into(buffer, prefix.as_bytes()));
+        }
+        Ok(copy_into(buffer, b"x"))
+    });
+    handle_connection(stream, &context);
+    (status_line(&written), reads.load(Ordering::SeqCst))
+}
+
 #[test]
 fn a_drip_fed_body_is_cut_at_the_request_deadline() {
-    let directory = tempfile::tempdir().unwrap();
-    let server = start_server_with_limits(
-        test_config(directory.path()),
-        fake_collector(),
-        TOKEN,
-        None,
-        Some((Duration::from_millis(800), 64)),
-    );
     let prefix = "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 200\r\n\r\n";
-    let (status, elapsed) = drip_feed(server.address, prefix, Duration::from_millis(50), Duration::from_secs(10));
-    assert_eq!(status, 408);
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    let (status, reads) = drip_fed_connection(prefix);
+    assert_eq!(status, "HTTP/1.1 408 Request Timeout");
+    assert_eq!(reads, 3);
 }
 
 #[test]
 fn a_drip_fed_request_head_is_cut_at_the_request_deadline() {
+    let prefix = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
+    let (status, reads) = drip_fed_connection(prefix);
+    assert_eq!(status, "HTTP/1.1 408 Request Timeout");
+    assert_eq!(reads, 3);
+}
+
+#[test]
+fn an_exhausted_request_deadline_answers_408_over_tcp() {
     let directory = tempfile::tempdir().unwrap();
     let server = start_server_with_limits(
         test_config(directory.path()),
         fake_collector(),
         TOKEN,
         None,
-        Some((Duration::from_millis(800), 64)),
+        Some((Duration::ZERO, 64)),
     );
-    let prefix = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
-    let (status, elapsed) = drip_feed(server.address, prefix, Duration::from_millis(50), Duration::from_secs(10));
-    assert_eq!(status, 408);
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    let mut stream = TcpStream::connect(server.address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    assert_eq!(status_of(&raw), 408, "{}", String::from_utf8_lossy(&raw));
+}
+
+fn connection_with_read_timeout_first(deadline: Duration, clock_step_on_timeout: Duration) -> (String, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new();
+    let context = scripted_context(directory.path(), deadline, &clock);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let script_reads = Arc::clone(&reads);
+    let script_clock = Arc::clone(&clock);
+    let (stream, written) = ScriptedStream::new(move |buffer| {
+        if script_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            script_clock.advance(clock_step_on_timeout);
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+        Ok(copy_into(buffer, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+    });
+    handle_connection(stream, &context);
+    (status_line(&written), reads.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_read_timeout_before_the_request_deadline_does_not_end_the_request() {
+    let (status, reads) = connection_with_read_timeout_first(Duration::from_secs(60), Duration::from_secs(30));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(reads, 2);
+}
+
+#[test]
+fn a_read_timeout_after_the_request_deadline_answers_408() {
+    let (status, reads) = connection_with_read_timeout_first(Duration::from_secs(60), Duration::from_secs(61));
+    assert_eq!(status, "HTTP/1.1 408 Request Timeout");
+    assert_eq!(reads, 1);
+}
+
+fn rejected_post_connection(head: &'static str, body: &'static [u8], later_bytes: usize) -> (String, usize, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new();
+    let context = scripted_context(directory.path(), Duration::from_secs(30), &clock);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let later_served = Arc::new(AtomicUsize::new(0));
+    let script_reads = Arc::clone(&reads);
+    let script_later = Arc::clone(&later_served);
+    let (stream, written) = ScriptedStream::new(move |buffer| {
+        if script_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut first = head.as_bytes().to_vec();
+            first.extend_from_slice(body);
+            return Ok(copy_into(buffer, &first));
+        }
+        let remaining = later_bytes - script_later.load(Ordering::SeqCst).min(later_bytes);
+        let chunk = remaining.min(buffer.len());
+        buffer[..chunk].fill(b'x');
+        script_later.fetch_add(chunk, Ordering::SeqCst);
+        Ok(chunk)
+    });
+    handle_connection(stream, &context);
+    (status_line(&written), reads.load(Ordering::SeqCst), later_served.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_rejected_post_whose_body_was_fully_read_does_not_linger() {
+    let head = "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 5\r\n\r\n";
+    let (status, reads, later_served) = rejected_post_connection(head, b"{nope", 1_000_000);
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert_eq!(reads, 1);
+    assert_eq!(later_served, 0);
+}
+
+#[test]
+fn a_rejected_oversized_post_drains_exactly_its_declared_body() {
+    let declared = 8192 * 122;
+    let head = "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 999424\r\n\r\n";
+    let (status, _reads, later_served) = rejected_post_connection(head, b"", 4 * 1024 * 1024);
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(later_served >= declared, "{later_served}");
+    assert!(later_served < declared + 8192, "{later_served}");
 }
 
 #[test]
 fn connections_beyond_the_handler_cap_get_503_and_slots_return_when_clients_leave() {
     let directory = tempfile::tempdir().unwrap();
-    let server = start_server_with_limits(
-        test_config(directory.path()),
-        fake_collector(),
-        TOKEN,
-        None,
-        Some((Duration::from_secs(30), 2)),
-    );
+    let (slot_released, released) = mpsc::channel();
+    let server = start_server_with(test_config(directory.path()), fake_collector(), TOKEN, None, move |context| {
+        context
+            .with_limits(Duration::from_secs(30), 2)
+            .with_slot_release_events(slot_released)
+    });
     let first = TcpStream::connect(server.address).unwrap();
     let second = TcpStream::connect(server.address).unwrap();
     let mut third = TcpStream::connect(server.address).unwrap();
-    third.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    third.set_read_timeout(Some(HANG_GUARD)).unwrap();
     let mut raw = Vec::new();
     let _ = third.read_to_end(&mut raw);
     assert_eq!(status_of(&raw), 503, "{}", String::from_utf8_lossy(&raw));
 
     drop(first);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let recovered = loop {
-        let health = request(server.address, "GET", "/health", &[], None);
-        if health.status == 200 || Instant::now() > deadline {
-            break health.status;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert_eq!(recovered, 200);
+    released.recv_timeout(HANG_GUARD).expect("handler slot released after the client left");
+    assert_eq!(request(server.address, "GET", "/health", &[], None).status, 200);
     drop(second);
 }
 
 #[test]
 fn a_rejected_oversized_post_releases_its_handler_slot_within_a_second() {
     let directory = tempfile::tempdir().unwrap();
-    let server = start_server_with_limits(
-        test_config(directory.path()),
-        fake_collector(),
-        TOKEN,
-        None,
-        Some((Duration::from_secs(30), 1)),
-    );
+    let (slot_released, released) = mpsc::channel();
+    let server = start_server_with(test_config(directory.path()), fake_collector(), TOKEN, None, move |context| {
+        context
+            .with_limits(Duration::from_secs(30), 1)
+            .with_slot_release_events(slot_released)
+    });
     let head = "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 4194304\r\n\r\n";
     let mut stalled = TcpStream::connect(server.address).unwrap();
-    stalled.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stalled.set_read_timeout(Some(HANG_GUARD)).unwrap();
     stalled.write_all(head.as_bytes()).unwrap();
     let mut raw = Vec::new();
     let _ = stalled.read_to_end(&mut raw);
     assert_eq!(status_of(&raw), 400);
 
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(3);
-    let status = loop {
-        let health = request(server.address, "GET", "/health", &[], None);
-        if health.status == 200 || Instant::now() > deadline {
-            break health.status;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    assert_eq!(status, 200);
+    released.recv_timeout(HANG_GUARD).expect("handler slot released while the client stays connected");
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(request(server.address, "GET", "/health", &[], None).status, 200);
     drop(stalled);
 }

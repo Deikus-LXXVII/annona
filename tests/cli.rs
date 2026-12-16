@@ -162,11 +162,8 @@ fn daemon_refuses_remote_bind_without_token() {
 fn serve_subcommand_answers_health_and_stops_on_sigterm() {
     use std::io::{BufRead, BufReader, Read, Write};
     let directory = tempfile::tempdir().unwrap();
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
     let mut child = Command::new(env!("CARGO_BIN_EXE_annona"))
-        .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .args(["serve", "--host", "127.0.0.1", "--port", "0"])
         .env("ANNONA_DATA_DIR", directory.path())
         .env("ANNONA_T3_USERDATA", directory.path().join("t3"))
         .env("ANNONA_FORNAX_URL", "")
@@ -181,7 +178,11 @@ fn serve_subcommand_answers_health_and_stops_on_sigterm() {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut banner = String::new();
     reader.read_line(&mut banner).unwrap();
-    assert!(banner.starts_with("annona-daemon listening on http://127.0.0.1:"), "{banner}");
+    let announced = banner
+        .strip_prefix("annona-daemon listening on http://127.0.0.1:")
+        .unwrap_or_else(|| panic!("{banner}"));
+    let port: u16 = announced.split_whitespace().next().unwrap().parse().unwrap();
+    assert_ne!(port, 0, "{banner}");
 
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(stream, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();

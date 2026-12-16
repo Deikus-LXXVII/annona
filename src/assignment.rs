@@ -430,26 +430,37 @@ fn resolve_eligibility(profile: &RoleProfile, importance: &str, filters: &Assign
     if role_fit.is_empty() {
         return Eligibility { pools: Vec::new(), shortfall: UnavailableReason::NoPoolCarriesRoleModel };
     }
-    let independent: Vec<RoleFit> = role_fit
-        .into_iter()
+    let every_fit: Vec<&RoleFit> = role_fit.iter().collect();
+    let independent: Vec<&RoleFit> = every_fit
+        .iter()
+        .copied()
         .filter(|fit| Some(fit.registration.family) != excluded_family)
         .collect();
     if independent.is_empty() {
         return Eligibility { pools: Vec::new(), shortfall: UnavailableReason::IndependentReviewExcludesAll };
     }
-    let pools: Vec<EligiblePool> = independent
-        .into_iter()
-        .filter_map(|fit| {
-            let model = models_dispatchable_in_pool(&fit, &allowed)
-                .into_iter()
-                .find(|model| available.as_ref().is_none_or(|set| set.contains(model)))?;
-            Some(EligiblePool {
-                target: Target { registration: fit.registration, model },
-                substituted: !quality_priority && fit.carried.first() != Some(&model),
+    let dispatchable_pools = |fits: &[&RoleFit]| -> Vec<EligiblePool> {
+        fits.iter()
+            .filter_map(|fit| {
+                let model = models_dispatchable_in_pool(fit, &allowed)
+                    .into_iter()
+                    .find(|model| available.as_ref().is_none_or(|set| set.contains(model)))?;
+                Some(EligiblePool {
+                    target: Target { registration: fit.registration, model },
+                    substituted: !quality_priority && fit.carried.first() != Some(&model),
+                })
             })
-        })
-        .collect();
-    let shortfall = if quality_priority {
+            .collect()
+    };
+    let pools = dispatchable_pools(&independent);
+    let exclusion_caused_shortfall = pools.is_empty()
+        && excluded_family.is_some()
+        && quality_priority
+        && profile.task_kind != "review"
+        && !dispatchable_pools(&every_fit).is_empty();
+    let shortfall = if exclusion_caused_shortfall {
+        UnavailableReason::IndependentReviewExcludesAll
+    } else if quality_priority {
         UnavailableReason::PrimaryModelUnavailable
     } else {
         UnavailableReason::AvailableModelsExcludeAll
