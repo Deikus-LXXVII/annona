@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use annona::daemon::{handle_connection, parse_hosts, parse_query, Clock, PollOutcome};
+use annona::daemon::{handle_connection, reject_connection, parse_hosts, parse_query, Clock, PollOutcome};
 use annona::error::Error;
 use annona::store::Store;
 use serde_json::{json, Value};
@@ -569,4 +569,92 @@ fn a_rejected_oversized_post_releases_its_handler_slot_within_a_second() {
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     assert_eq!(request(server.address, "GET", "/health", &[], None).status, 200);
     drop(stalled);
+}
+
+const OVERFLOW_REQUEST_BODY_BYTES: usize = 12 * 1024;
+
+fn full_overflow_request() -> Vec<u8> {
+    let body = format!("{{\"padding\":\"{}\"}}", "x".repeat(OVERFLOW_REQUEST_BODY_BYTES));
+    let mut request = format!(
+        "POST /api/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body.as_bytes());
+    request
+}
+
+#[test]
+fn an_overflow_tcp_client_that_sent_a_full_request_still_reads_the_503() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server_with(test_config(directory.path()), fake_collector(), TOKEN, None, |context| {
+        context.with_limits(Duration::from_secs(30), 1)
+    });
+    let _idle = TcpStream::connect(server.address).unwrap();
+    let mut overflow = TcpStream::connect(server.address).unwrap();
+    overflow.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    overflow.write_all(&full_overflow_request()).unwrap();
+    let mut raw = Vec::new();
+    overflow.read_to_end(&mut raw).expect("the 503 arrives without a connection reset");
+    assert_eq!(status_of(&raw), 503, "{}", String::from_utf8_lossy(&raw));
+    assert!(String::from_utf8_lossy(&raw).contains("too many connections"));
+}
+
+#[test]
+fn an_overflow_unix_client_that_sent_a_full_request_still_reads_the_503() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path());
+    let socket_path = config.socket_path();
+    let server = start_server_with(config, fake_collector(), TOKEN, None, |context| {
+        context.with_local_connection_limit(1)
+    });
+    let listener = annona::daemon::bind_unix_socket(&socket_path).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serving = {
+        let context = Arc::clone(&server.context);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || annona::daemon::serve_unix(listener, context, stop))
+    };
+    let _idle = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+    let mut overflow = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+    overflow.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    overflow.write_all(&full_overflow_request()).unwrap();
+    let mut raw = Vec::new();
+    let outcome = overflow.read_to_end(&mut raw);
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(&socket_path);
+    serving.join().unwrap();
+    outcome.expect("the 503 arrives without a connection reset");
+    assert_eq!(status_of(&raw), 503, "{}", String::from_utf8_lossy(&raw));
+}
+
+fn rejected_connection_that_keeps_sending(clock_step_per_read: Duration) -> (String, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new();
+    let context = scripted_context(directory.path(), Duration::from_secs(30), &clock);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let script_reads = Arc::clone(&reads);
+    let script_clock = Arc::clone(&clock);
+    let (stream, written) = ScriptedStream::new(move |buffer| {
+        script_reads.fetch_add(1, Ordering::SeqCst);
+        script_clock.advance(clock_step_per_read);
+        buffer.fill(b'x');
+        Ok(buffer.len())
+    });
+    reject_connection(stream, &context);
+    (status_line(&written), reads.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_rejected_client_that_never_stops_sending_is_cut_at_the_byte_cap() {
+    let (status, reads) = rejected_connection_that_keeps_sending(Duration::ZERO);
+    assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+    assert!(reads > 0 && reads * 8192 <= 64 * 1024 + 8192, "{reads}");
+}
+
+#[test]
+fn a_rejected_client_that_trickles_is_cut_at_the_linger_deadline() {
+    let (status, reads) = rejected_connection_that_keeps_sending(Duration::from_millis(100));
+    assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+    assert_eq!(reads, 3);
 }

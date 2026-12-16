@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A client that connects while the handler cap is full now reliably reads the `503 too many connections` reply over TCP and the Unix socket, also on Linux. The daemon used to write the 503 on the accept thread and close the socket with the client's request still unread, which on Linux resets the connection and could discard the reply.
+- Rejections run on one `annona-rejection` thread behind a bounded queue of 32 connections. The accept loop only hands the connection over with `try_send` and never waits; when the queue is full the connection is dropped without a reply. The worker writes the 503 (500 ms write timeout), shuts down the write side, then reads and discards up to 64 KiB of the request for at most 250 ms before it closes, so a slow client delays only other rejected clients and never an accept.
+- The `annona` CLI and MCP socket client now ignore a connection reset after the reply only when the bytes received equal the reply's `Content-Length`. A reset after a partial body is returned as an error instead of being parsed.
+
 ## 1.2.0
 
 - New MCP tools `annona_plan` and `annona_reserve`, with `POST /api/plan` and `POST /api/reserve`. `annona_plan` routes a batch of tasks and answers `start_now`, `queue`, or `combine` per task. Each `start_now` creates a 30-minute reservation keyed by the assignment `route_id`, so agents that run at once share pool concurrency limits (`antigravity-gemini` 3, other pools their mode `max_subagents`) and run one `heavy_build` per host. `annona_reserve` confirms, heartbeats, or releases a reservation; repeating `confirm` or `release` is safe. Expired reservations are swept on every plan, reserve, and route call.

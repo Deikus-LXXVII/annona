@@ -6,7 +6,7 @@ use std::path::Path;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{sync_channel, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,7 +36,10 @@ const MAX_HEADER_COUNT: usize = 100;
 const IDLE_AFTER_SEC: f64 = 900.0;
 const CONNECTION_STACK_BYTES: usize = 1024 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
-const REJECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const REJECTION_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const REJECTION_LINGER: Duration = Duration::from_millis(250);
+const REJECTION_LINGER_BYTES: u64 = 64 * 1024;
+const REJECTION_QUEUE_CAPACITY: usize = 32;
 const REJECTED_BODY_LINGER: Duration = Duration::from_millis(500);
 const REJECTED_BODY_LINGER_BYTES: u64 = 4 * 1024 * 1024;
 pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
@@ -1096,21 +1099,50 @@ pub fn handle_connection<S: ClientStream>(stream: S, context: &ServerContext) {
     }
 }
 
+pub fn reject_connection<S: ClientStream>(mut stream: S, context: &ServerContext) {
+    stream.apply_timeouts(REJECTION_WRITE_TIMEOUT);
+    write_response(&mut stream, &error_response(503, "too many connections"));
+    stream.finish_writing();
+    let mut request_reader = DeadlineReader {
+        stream,
+        deadline: context.clock.now() + REJECTION_LINGER,
+        clock: Arc::clone(&context.clock),
+    };
+    let _ = std::io::copy(
+        &mut request_reader.by_ref().take(REJECTION_LINGER_BYTES),
+        &mut std::io::sink(),
+    );
+}
+
+fn spawn_rejection_worker<S: ClientStream>(context: &Arc<ServerContext>) -> SyncSender<S> {
+    let (rejected_streams, pending) = sync_channel::<S>(REJECTION_QUEUE_CAPACITY);
+    let worker_context = Arc::clone(context);
+    let _ = thread::Builder::new()
+        .name("annona-rejection".to_string())
+        .stack_size(CONNECTION_STACK_BYTES)
+        .spawn(move || {
+            for stream in pending {
+                reject_connection(stream, &worker_context);
+            }
+        });
+    rejected_streams
+}
+
 fn accept_loop<S: ClientStream>(
     connections: impl Iterator<Item = std::io::Result<S>>,
     context: Arc<ServerContext>,
     stop: Arc<AtomicBool>,
 ) {
+    let rejected_streams = spawn_rejection_worker::<S>(&context);
     for incoming in connections {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(mut stream) = incoming else {
+        let Ok(stream) = incoming else {
             continue;
         };
         let Some(slot) = ConnectionSlot::acquire(&context, S::TRUSTED_LOCAL) else {
-            stream.apply_timeouts(REJECTION_WRITE_TIMEOUT);
-            write_response(&mut stream, &error_response(503, "too many connections"));
+            let _ = rejected_streams.try_send(stream);
             continue;
         };
         let connection_context = Arc::clone(&context);
