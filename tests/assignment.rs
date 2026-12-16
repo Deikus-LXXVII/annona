@@ -908,3 +908,87 @@ fn antigravity_targets_carry_the_thought_level_option() {
     let result = route(&store, &gemini, "swarm", None, &AssignmentFilters::default());
     assert_eq!(result["assignment"]["target"]["options"], json!({"thought_level": "high"}));
 }
+
+#[test]
+fn quality_hold_prefers_a_known_recovery_over_an_unknown_reset() {
+    let (_directory, store) = open_store();
+    let held = overview(vec![
+        ("claude", blocked_without_known_reset()),
+        ("antigravity-3p", cooldown(120.0)),
+        ("antigravity-gemini", surge()),
+    ]);
+    let result = route(&store, &held, "bug-fix", Some("critical"), &AssignmentFilters::default());
+    let assignment = &result["assignment"];
+    assert_eq!(assignment["decision"], "wait");
+    assert_eq!(assignment["reason"], "quality_hold");
+    assert_eq!(assignment["wait_seconds"], 120);
+    assert_eq!(result["candidates"][0]["pool_id"], "antigravity-3p");
+
+    let swapped = overview(vec![
+        ("claude", cooldown(120.0)),
+        ("antigravity-3p", blocked_without_known_reset()),
+        ("antigravity-gemini", surge()),
+    ]);
+    let result = route(&store, &swapped, "bug-fix", Some("critical"), &AssignmentFilters::default());
+    assert_eq!(result["assignment"]["reason"], "quality_hold");
+    assert_eq!(result["assignment"]["wait_seconds"], 120);
+    assert_eq!(result["candidates"][0]["pool_id"], "claude");
+
+    let all_unknown = overview(vec![
+        ("claude", blocked_without_known_reset()),
+        ("antigravity-3p", blocked_without_known_reset()),
+        ("antigravity-gemini", surge()),
+    ]);
+    let result = route(&store, &all_unknown, "bug-fix", Some("critical"), &AssignmentFilters::default());
+    assert_eq!(result["assignment"]["reason"], "reset_unknown");
+    assert_eq!(result["assignment"]["wait_seconds"], 300);
+}
+
+#[test]
+fn multi_family_quality_roles_never_downgrade_inside_any_best_fit_family() {
+    let (_directory, store) = open_store();
+    let cases: [(&str, &str, &str); 4] = [
+        ("interrogate", "high", "gemini-4-hydrogen"),
+        ("arena", "high", "gemini-4-hydrogen"),
+        ("review", "critical", "claude-haiku-5-5"),
+        ("research", "critical", "gemini-4-hydrogen"),
+    ];
+    for (role, importance, available) in cases {
+        let only = models(&[available]);
+        let filters = AssignmentFilters { available_models: Some(&only), ..AssignmentFilters::default() };
+        let result = route(&store, &all_surge(), role, Some(importance), &filters);
+        let assignment = &result["assignment"];
+        assert_eq!(assignment["decision"], "unavailable", "{role} {available}");
+        assert_eq!(assignment["reason"], "primary_model_unavailable", "{role} {available}");
+        assert!(assignment["target"].is_null(), "{role} {available}");
+    }
+
+    let routine_only = models(&["gemini-4-hydrogen"]);
+    let filters = AssignmentFilters { available_models: Some(&routine_only), ..AssignmentFilters::default() };
+    let routine = route(&store, &all_surge(), "research", Some("normal"), &filters);
+    assert_eq!(routine["assignment"]["target"]["model"], "gemini-4-hydrogen");
+    assert_eq!(routine["assignment"]["reason"], "model_substituted");
+
+    let role_model = models(&["gemini-4-neon"]);
+    let filters = AssignmentFilters { available_models: Some(&role_model), ..AssignmentFilters::default() };
+    let kept = route(&store, &all_surge(), "research", Some("critical"), &filters);
+    assert_eq!(kept["assignment"]["target"]["model"], "gemini-4-neon");
+    assert_eq!(kept["assignment"]["reason"], "best_fit");
+}
+
+#[test]
+fn fallback_is_offered_between_pools_of_equal_fit_for_quality_work() {
+    let (_directory, store) = open_store();
+    let result = route(&store, &all_surge(), "thermos", None, &claude_author());
+    let assignment = &result["assignment"];
+    assert_eq!(assignment["decision"], "dispatch");
+    assert_eq!(assignment["reason"], "model_substituted");
+    let primary_pool = assignment["target"]["pool_id"].as_str().unwrap();
+    let fallback_pool = assignment["fallback"]["pool_id"].as_str().expect("fallback expected");
+    assert_ne!(primary_pool, fallback_pool);
+    assert_ne!(family_of_pool(fallback_pool), "claude");
+
+    let best_fit_primary = route(&store, &all_surge(), "bug-fix", Some("critical"), &AssignmentFilters::default());
+    assert_eq!(best_fit_primary["assignment"]["target"]["pool_id"], "claude");
+    assert_eq!(best_fit_primary["assignment"]["fallback"]["pool_id"], "antigravity-3p");
+}

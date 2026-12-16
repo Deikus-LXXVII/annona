@@ -403,7 +403,7 @@ fn resolve_eligibility(profile: &RoleProfile, filters: &AssignmentFilters, quali
     let mut pools: Vec<EligiblePool> = Vec::new();
     let mut best_fit_pool_lost_its_model = false;
     for fit in independent {
-        let keeps_role_tier = quality_priority && Some(fit.registration.family) == primary_family;
+        let keeps_role_tier = quality_priority && !fit.carried.is_empty();
         let model = dispatchable_models(&fit, !keeps_role_tier)
             .into_iter()
             .find(|model| available.as_ref().is_none_or(|set| set.contains(model)));
@@ -472,13 +472,14 @@ fn decide(route: &Value, eligibility: &Eligibility) -> Decision {
         return Decision::Unavailable { reason: UnavailableReason::NoCandidatePool };
     };
     let quality_priority = candidate_flag(route, "quality_priority");
+    let primary_fit = primary.get("model_fit").and_then(Value::as_str);
     let fallback = candidates
         .iter()
         .skip(1)
         .filter(|candidate| {
             candidate_flag(candidate, "can_dispatch")
                 && candidate_pool_id(candidate) != candidate_pool_id(primary)
-                && (!quality_priority || candidate.get("model_fit").and_then(Value::as_str) == Some("best_fit"))
+                && (!quality_priority || candidate.get("model_fit").and_then(Value::as_str) == primary_fit)
         })
         .find_map(|candidate| eligibility.find(candidate_pool_id(candidate)))
         .map(|pool| pool.target);

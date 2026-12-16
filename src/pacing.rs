@@ -804,13 +804,36 @@ pub fn apply_cross_provider_offload(pools: &mut [Value]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RecoveryWait {
+    Known(i64),
+    Unknown,
+}
+
+impl RecoveryWait {
+    fn from_reported_seconds(seconds: i64) -> Self {
+        if seconds > 0 {
+            Self::Known(seconds)
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn seconds(self) -> i64 {
+        match self {
+            Self::Known(seconds) => seconds,
+            Self::Unknown => 0,
+        }
+    }
+}
+
 struct Candidate {
     pool_id: String,
     can_dispatch: bool,
     best_fit: bool,
     pool_order: usize,
     score: f64,
-    wait_seconds: i64,
+    recovery_wait: RecoveryWait,
     mode: String,
     operating_mode: String,
     entry: Value,
@@ -876,14 +899,16 @@ fn build_candidate(
         Value::from("")
     };
     let score = round_to(score, 2);
-    let wait_seconds = pacing.get("wait_seconds").and_then(Value::as_i64).unwrap_or(0);
+    let recovery_wait = RecoveryWait::from_reported_seconds(
+        pacing.get("wait_seconds").and_then(Value::as_i64).unwrap_or(0),
+    );
     Some(Candidate {
         pool_id: pool_id.to_string(),
         can_dispatch,
         best_fit,
         pool_order: rank_index,
         score,
-        wait_seconds,
+        recovery_wait,
         mode: mode.to_string(),
         operating_mode: operating_mode.to_string(),
         entry: json!({
@@ -900,7 +925,7 @@ fn build_candidate(
             "min_subagents": pacing.get("min_subagents").cloned().unwrap_or(Value::Null),
             "max_subagents": pacing.get("max_subagents").cloned().unwrap_or(Value::Null),
             "recommended_concurrency": pacing.get("recommended_concurrency").cloned().unwrap_or(Value::Null),
-            "wait_seconds": wait_seconds,
+            "wait_seconds": recovery_wait.seconds(),
             "subagent_policy": policy,
             "score": score,
             "reason": reason,
@@ -1013,8 +1038,8 @@ fn apply_quality_order(candidates: &mut Vec<Candidate>) -> QualityOutcome {
         .enumerate()
         .filter(|(_, candidate)| candidate.best_fit && candidate.mode == "COOLDOWN")
         .min_by(|(_, left), (_, right)| {
-            left.wait_seconds
-                .cmp(&right.wait_seconds)
+            left.recovery_wait
+                .cmp(&right.recovery_wait)
                 .then(left.pool_order.cmp(&right.pool_order))
         })
         .map(|(index, _)| index);
@@ -1102,7 +1127,7 @@ fn routing_guidance(
         );
         return format!(
             "Quality hold: best-fit pool '{}' (pstack model '{}') is in COOLDOWN with {}s until recovery; {skipped}. Wait for it instead of downgrading. {reminder}",
-            primary.pool_id, profile.pstack_model, primary.wait_seconds
+            primary.pool_id, profile.pstack_model, primary.recovery_wait.seconds()
         );
     }
     if outcome.fell_back {
