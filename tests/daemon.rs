@@ -658,3 +658,23 @@ fn a_rejected_client_that_trickles_is_cut_at_the_linger_deadline() {
     assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
     assert_eq!(reads, 3);
 }
+
+#[test]
+fn stalled_overflow_clients_never_delay_the_next_accepted_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let (slot_released, released) = mpsc::channel();
+    let server = start_server_with(test_config(directory.path()), fake_collector(), TOKEN, None, move |context| {
+        context
+            .with_limits(Duration::from_secs(30), 1)
+            .with_slot_release_events(slot_released)
+    });
+    let idle = TcpStream::connect(server.address).unwrap();
+    let stalled_overflow_clients: Vec<TcpStream> =
+        (0..20).map(|_| TcpStream::connect(server.address).unwrap()).collect();
+    drop(idle);
+    released.recv_timeout(HANG_GUARD).expect("handler slot released after the idle client left");
+    let started = Instant::now();
+    assert_eq!(request(server.address, "GET", "/health", &[], None).status, 200);
+    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+    drop(stalled_overflow_clients);
+}
