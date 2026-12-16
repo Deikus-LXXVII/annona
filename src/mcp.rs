@@ -267,7 +267,7 @@ fn compact_recommendation(recommended: &Value) -> Value {
     } else {
         json!([])
     };
-    json!({
+    let mut compacted = json!({
         "pool_id": field("pool_id"),
         "provider": field("provider"),
         "models": models,
@@ -281,7 +281,11 @@ fn compact_recommendation(recommended: &Value) -> Value {
         "model_fit": field("model_fit"),
         "consolidate_tasks": consolidate,
         "wait_seconds": recommended.get("wait_seconds").cloned().unwrap_or(Value::from(0)),
-    })
+    });
+    if let (Some(observed), Some(object)) = (recommended.get("observed_outcomes"), compacted.as_object_mut()) {
+        object.insert("observed_outcomes".to_string(), observed.clone());
+    }
+    compacted
 }
 
 pub fn compact_route(route: &Value) -> Value {
@@ -299,13 +303,17 @@ pub fn compact_route(route: &Value) -> Value {
                 .skip(1)
                 .map(|candidate| {
                     let field = |key: &str| candidate.get(key).cloned().unwrap_or(Value::Null);
-                    json!({
+                    let mut alternative = json!({
                         "pool_id": field("pool_id"),
                         "operating_mode": field("operating_mode"),
                         "remaining_pct": field("remaining_pct"),
                         "can_dispatch": field("can_dispatch"),
                         "model_fit": field("model_fit"),
-                    })
+                    });
+                    if let (Some(observed), Some(object)) = (candidate.get("observed_outcomes"), alternative.as_object_mut()) {
+                        object.insert("observed_outcomes".to_string(), observed.clone());
+                    }
+                    alternative
                 })
                 .collect()
         })

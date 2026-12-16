@@ -1180,7 +1180,7 @@ pub fn recommend_route_restricted(
     request: &RouteRequest,
     eligible_pools: Option<&HashSet<String>>,
 ) -> Value {
-    build_route(pools, request, eligible_pools, false)
+    build_route(pools, request, eligible_pools, false, None)
 }
 
 pub fn recommend_route_with_blocked_pools(
@@ -1188,7 +1188,17 @@ pub fn recommend_route_with_blocked_pools(
     request: &RouteRequest,
     eligible_pools: Option<&HashSet<String>>,
 ) -> Value {
-    build_route(pools, request, eligible_pools, true)
+    build_route(pools, request, eligible_pools, true, None)
+}
+
+pub fn recommend_route_promoting(
+    pools: &[Value],
+    request: &RouteRequest,
+    eligible_pools: Option<&HashSet<String>>,
+    keep_blocked_pools: bool,
+    promoted_pool: &str,
+) -> Value {
+    build_route(pools, request, eligible_pools, keep_blocked_pools, Some(promoted_pool))
 }
 
 fn build_route(
@@ -1196,6 +1206,7 @@ fn build_route(
     request: &RouteRequest,
     eligible_pools: Option<&HashSet<String>>,
     keep_blocked_pools: bool,
+    promoted_pool: Option<&str>,
 ) -> Value {
     let profile = resolve_profile(request);
     let importance = effective_importance(profile, request);
@@ -1237,6 +1248,12 @@ fn build_route(
         order_by_score(&mut candidates);
         QualityOutcome { hold: false, fell_back: false }
     };
+    if let Some(promoted_index) = promoted_pool
+        .and_then(|promoted| candidates.iter().position(|candidate| candidate.pool_id == promoted))
+    {
+        let promoted = candidates.remove(promoted_index);
+        candidates.insert(0, promoted);
+    }
 
     let primary = candidates.first();
     let surplus = dispatchable_surplus(&candidates);

@@ -346,6 +346,29 @@ impl Store {
         Ok(entry)
     }
 
+    pub fn save_state(&self, key: &str, ts: f64, payload: &Value) -> Result<()> {
+        let payload_json = serde_json::to_string(payload)?;
+        self.immediate(|connection| {
+            connection.execute(
+                "insert or replace into latest_state(key, ts, payload_json) values(?, ?, ?)",
+                params![key, ts, payload_json],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn load_state(&self, key: &str) -> Result<Option<(f64, Value)>> {
+        let connection = self.lock();
+        let entry: Option<(f64, String)> = connection
+            .query_row(
+                "select ts, payload_json from latest_state where key=?",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(entry.and_then(|(ts, text)| serde_json::from_str::<Value>(&text).ok().map(|payload| (ts, payload))))
+    }
+
     pub fn load_latest_overview(&self) -> Result<Option<Value>> {
         let payload: Option<String> = {
             let connection = self.lock();

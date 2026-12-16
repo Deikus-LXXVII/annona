@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod httpclient;
 pub mod ipc;
+pub mod outcomes;
 pub mod pacing;
 pub mod plan;
 pub mod process;

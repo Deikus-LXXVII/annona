@@ -1273,6 +1273,7 @@ pub fn run_daemon(config: Config) -> i32 {
     });
 
     poller.start();
+    let outcome_refresher = crate::outcomes::OutcomeRefresher::start(config.clone(), Arc::clone(&store));
     let bound_list: Vec<String> = hosts
         .iter()
         .zip(&listeners)
@@ -1317,6 +1318,9 @@ pub fn run_daemon(config: Config) -> i32 {
     }
     if socket_bound {
         let _ = std::fs::remove_file(&socket_path);
+    }
+    if let Some(refresher) = &outcome_refresher {
+        refresher.stop();
     }
     poller.stop();
     0

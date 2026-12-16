@@ -11,6 +11,7 @@ pub struct Config {
     pub opencode_bin: String,
     pub grok_bin: String,
     pub fornax_url: String,
+    pub tabularium_url: String,
     pub bind_host: String,
     pub bind_port: u16,
     pub poll_interval_sec: u64,
@@ -75,6 +76,7 @@ impl Config {
             fornax_url: std::env::var("ANNONA_FORNAX_URL")
                 .map(|value| value.trim().to_string())
                 .unwrap_or_else(|_| "http://127.0.0.1:8765".to_string()),
+            tabularium_url: env_trimmed("ANNONA_TABULARIUM_URL").unwrap_or_default(),
             bind_host: env_trimmed("ANNONA_HOST").unwrap_or_else(|| "127.0.0.1".to_string()),
             bind_port: env_parsed("ANNONA_PORT", 8766),
             poll_interval_sec: env_parsed("ANNONA_POLL_SEC", 300),

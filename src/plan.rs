@@ -236,6 +236,7 @@ struct Occupancy {
 pub fn plan_batch(store: &Store, overview: &Value, request: &PlanRequest, now: f64) -> Result<Value> {
     let no_pools = Vec::new();
     let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
+    let observed = crate::outcomes::load_cached(store, now);
     store.immediate(|connection| {
         expire_due(connection, now)?;
         let mut occupancy = Occupancy {
@@ -258,6 +259,7 @@ pub fn plan_batch(store: &Store, overview: &Value, request: &PlanRequest, now: f
                     available_models: request.available_models.as_deref(),
                     require_independent_review: None,
                 },
+                observed.as_ref(),
                 now,
             )?;
             Store::insert_route_decision(connection, &evaluated.decision_record(now))?;

@@ -20,6 +20,7 @@ pub fn test_config(directory: &std::path::Path) -> Config {
     config.data_dir = directory.to_path_buf();
     config.t3_userdata_dir = directory.join("t3");
     config.fornax_url = String::new();
+    config.tabularium_url = String::new();
     config.claude_quota_bin = "annona-test-missing-claude-quota".to_string();
     config.agy_bin = "annona-test-missing-agy".to_string();
     config.opencode_bin = "annona-test-missing-opencode".to_string();

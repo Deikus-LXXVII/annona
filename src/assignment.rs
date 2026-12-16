@@ -7,8 +7,9 @@ use serde_json::{json, Map, Value};
 
 use crate::collectors::{CLAUDE_MODELS, GEMINI_MODELS, THIRD_PARTY_MODELS};
 use crate::error::{Error, Result};
+use crate::outcomes::{self, PoolTarget, RoutingOutcomes};
 use crate::pacing::{
-    compute_swarm_split, compute_swarm_split_for, recommend_route_restricted,
+    compute_swarm_split, compute_swarm_split_for, recommend_route_promoting, recommend_route_restricted,
     recommend_route_with_blocked_pools, resolve_route_importance, resolve_route_profile, role_profile,
     RoleProfile, RouteRequest,
 };
@@ -175,6 +176,7 @@ pub enum DispatchReason {
     Offloaded,
     LowerFitPool,
     ModelSubstituted,
+    OutcomeTiebreak,
 }
 
 impl DispatchReason {
@@ -184,6 +186,7 @@ impl DispatchReason {
             Self::Offloaded => "offloaded",
             Self::LowerFitPool => "lower_fit_pool",
             Self::ModelSubstituted => "model_substituted",
+            Self::OutcomeTiebreak => "outcome_tiebreak",
         }
     }
 }
@@ -526,7 +529,10 @@ fn decide(route: &Value, eligibility: &Eligibility) -> Decision {
         .map(|pool| pool.target);
     let offloaded = route.get("offloaded_from").is_some_and(|value| !value.is_null());
     let lower_fit = primary.get("model_fit").and_then(Value::as_str) == Some("fallback");
-    let reason = if chosen.substituted {
+    let outcome_tiebreak = route.get("outcome_tiebreak").is_some_and(|detail| !detail.is_null());
+    let reason = if outcome_tiebreak {
+        DispatchReason::OutcomeTiebreak
+    } else if chosen.substituted {
         DispatchReason::ModelSubstituted
     } else if offloaded {
         DispatchReason::Offloaded
@@ -620,6 +626,7 @@ pub fn evaluate_route(
     overview: &Value,
     request: &RouteRequest,
     filters: &AssignmentFilters,
+    observed: Option<&RoutingOutcomes>,
     now: f64,
 ) -> Result<EvaluatedRoute> {
     let author_family = declared_author_family(filters)?;
@@ -631,7 +638,26 @@ pub fn evaluate_route(
     let eligible_ids = eligibility.pool_ids();
 
     let mut route = recommend_route_restricted(pools, request, Some(&eligible_ids));
-    let decision_route = recommend_route_with_blocked_pools(pools, request, Some(&eligible_ids));
+    let mut decision_route = recommend_route_with_blocked_pools(pools, request, Some(&eligible_ids));
+    if let Some(stats) = observed {
+        let pool_targets: Vec<PoolTarget> = eligibility
+            .pools
+            .iter()
+            .map(|pool| PoolTarget {
+                pool_id: pool.target.registration.pool_id,
+                provider: pool.target.registration.driver_kind,
+                model: pool.target.model,
+                substituted: pool.substituted,
+            })
+            .collect();
+        if let Some(tiebreak) = outcomes::find_outcome_tiebreak(&route, profile.role, &pool_targets, stats) {
+            route = recommend_route_promoting(pools, request, Some(&eligible_ids), false, &tiebreak.to_pool);
+            decision_route = recommend_route_promoting(pools, request, Some(&eligible_ids), true, &tiebreak.to_pool);
+            outcomes::attach_outcome_tiebreak(&mut route, &tiebreak);
+            outcomes::attach_outcome_tiebreak(&mut decision_route, &tiebreak);
+        }
+        outcomes::annotate_observed_outcomes(&mut route, profile.role, &pool_targets, stats);
+    }
     let decision = decide(&decision_route, &eligibility);
     let (snapshot_age_sec, stale) = snapshot_status(overview, now);
     let assignment = Assignment {
@@ -673,7 +699,8 @@ pub fn route_with_assignment_at(
     filters: &AssignmentFilters,
     now: f64,
 ) -> Result<Value> {
-    let evaluated = evaluate_route(overview, request, filters, now)?;
+    let observed = outcomes::load_cached(store, now);
+    let evaluated = evaluate_route(overview, request, filters, observed.as_ref(), now)?;
     store.expire_stale_reservations(now)?;
     store.record_route_decision(&evaluated.decision_record(now))?;
     Ok(evaluated.route)

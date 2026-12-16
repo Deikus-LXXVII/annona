@@ -1205,7 +1205,7 @@ fn quality_work_never_dispatches_a_model_outside_the_allowed_set_for_any_role_an
                             require_independent_review: None,
                         };
                         let request = request_for(profile.role, Some(importance));
-                        let evaluated = evaluate_route(&scenario_overview, &request, &filters, NOW).unwrap();
+                        let evaluated = evaluate_route(&scenario_overview, &request, &filters, None, NOW).unwrap();
                         assert_eq!(evaluated.importance, resolve_route_importance(&request));
                         let allowed = allowed_models(profile, importance, &filters);
                         let context = format!("{} {importance} {scenario} {author_family:?} {available:?}", profile.role);
