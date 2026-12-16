@@ -1,3 +1,5 @@
+mod support;
+
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output};
 
@@ -214,33 +216,78 @@ fn route_accepts_role_and_importance_flags() {
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("--role"));
 }
 
+fn seed_surging_snapshot(data_dir: &std::path::Path) {
+    let config = support::test_config(data_dir);
+    let store = annona::store::Store::open(&config.db_path()).unwrap();
+    let collector = support::scenario_collector(["surge", "surge", "surge", "surge"]);
+    collector(&config, &store, false).unwrap();
+}
+
+fn route_assignment(data_dir: &std::path::Path, extra: &[&str]) -> Value {
+    let mut arguments = vec!["route"];
+    arguments.extend_from_slice(extra);
+    let output = run(None, &arguments, data_dir);
+    assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+    stdout_json(&output)["assignment"].clone()
+}
+
 #[test]
-fn route_prints_assignment_and_accepts_independence_flags() {
+fn route_prints_assignment_and_applies_independence_flags() {
     let directory = tempfile::tempdir().unwrap();
-    let route = run(
-        None,
+    seed_surging_snapshot(directory.path());
+
+    let unrestricted = route_assignment(directory.path(), &["--role", "feature"]);
+    assert!(unrestricted["route_id"].as_str().unwrap().starts_with("rt_"));
+    assert_eq!(unrestricted["decision"], "dispatch");
+    assert_eq!(unrestricted["target"]["pool_id"], "claude");
+
+    let reviewed = route_assignment(directory.path(), &["--role", "review", "--author-family", "claude"]);
+    assert_eq!(reviewed["decision"], "dispatch");
+    assert!(matches!(reviewed["target"]["pool_id"].as_str(), Some("cursor-grok" | "antigravity-gemini")));
+
+    let narrowed = route_assignment(
+        directory.path(),
         &[
-            "route",
             "--role",
             "review",
             "--author-family",
             "claude",
             "--available-models",
-            "grok-4.7, gemini-4-neon",
+            "gemini-4-neon, claude-sonnet-5-5",
             "--require-independent-review",
             "true",
-            "--refresh",
         ],
-        directory.path(),
     );
-    assert!(route.status.success(), "{}", String::from_utf8_lossy(&route.stderr));
-    let body = stdout_json(&route);
-    let assignment = &body["assignment"];
-    assert!(assignment["route_id"].as_str().unwrap().starts_with("rt_"));
-    assert!(assignment["decision"].is_string());
-    assert!(assignment["stale"].is_boolean());
-    assert!(!assignment["target"]["model"].as_str().unwrap_or("").starts_with("claude-"));
+    assert_eq!(narrowed["decision"], "dispatch");
+    assert_eq!(narrowed["target"]["pool_id"], "antigravity-gemini");
+    assert_eq!(narrowed["target"]["model"], "gemini-4-neon");
+
+    let enforced = route_assignment(
+        directory.path(),
+        &["--role", "feature", "--author-family", "claude", "--require-independent-review", "true"],
+    );
+    assert_eq!(enforced["decision"], "dispatch");
+    assert_ne!(enforced["target"]["pool_id"], "claude");
+    assert_ne!(enforced["target"]["pool_id"], "antigravity-3p");
+
+    let opted_out = route_assignment(
+        directory.path(),
+        &["--role", "review", "--author-family", "claude", "--require-independent-review", "false", "--available-models", "claude-sonnet-5-5"],
+    );
+    assert_eq!(opted_out["target"]["pool_id"], "claude");
+
     let rejected = run(None, &["route", "--require-independent-review", "maybe"], directory.path());
     assert_eq!(rejected.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("--require-independent-review"));
+}
+
+#[test]
+fn route_rejects_unknown_author_family() {
+    let directory = tempfile::tempdir().unwrap();
+    seed_surging_snapshot(directory.path());
+    let output = run(None, &["route", "--role", "review", "--author-family", "claud"], directory.path());
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("author_family") && stderr.contains("claud"), "{stderr}");
+    assert!(output.stdout.is_empty());
 }

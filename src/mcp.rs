@@ -78,7 +78,7 @@ pub fn tools() -> &'static Value {
                         "role": {"type": "string", "enum": PSTACK_ROLES},
                         "importance": {"type": "string", "enum": IMPORTANCE_LEVELS},
                         "urgency": {"type": "string", "enum": ["normal", "high"], "default": "normal"},
-                        "author_family": {"type": "string"},
+                        "author_family": {"type": "string", "description": "Model family of the work being reviewed: claude, gemini, grok or gpt. Also accepted: vendor names (anthropic, google, xai, openai, codex), a model id such as claude-sonnet-5-5, or an unambiguous driver kind or provider id such as claudeAgent or cursor. Any other value is rejected."},
                         "available_models": {"type": "array", "items": {"type": "string"}},
                         "require_independent_review": {"type": "boolean"},
                         "refresh": {"type": "boolean", "default": false},

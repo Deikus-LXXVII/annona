@@ -6,15 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Map, Value};
 
 use crate::collectors::{CLAUDE_MODELS, GEMINI_MODELS, THIRD_PARTY_MODELS};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::pacing::{
-    compute_swarm_split, compute_swarm_split_for, recommend_route_restricted, resolve_route_importance,
-    resolve_route_profile, RoleProfile, RouteRequest,
+    compute_swarm_split, compute_swarm_split_for, recommend_route_restricted,
+    recommend_route_with_blocked_pools, resolve_route_importance, resolve_route_profile, RoleProfile,
+    RouteRequest,
 };
 use crate::store::{RouteDecisionRecord, Store};
 use crate::util::{finite_float, now_ts, round_to};
 
 pub const STALE_AFTER_SECONDS: f64 = 600.0;
+pub const UNKNOWN_RESET_WAIT_SECONDS: i64 = 300;
 
 const ROUTE_ID_PREFIX: &str = "rt_";
 const CROCKFORD_LOWERCASE: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -30,14 +32,40 @@ pub enum ModelFamily {
 }
 
 impl ModelFamily {
-    pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_lowercase().as_str() {
-            "claude" => Some(Self::Claude),
-            "gemini" => Some(Self::Gemini),
-            "grok" => Some(Self::Grok),
-            "gpt" => Some(Self::Gpt),
-            _ => None,
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::Grok => "grok",
+            Self::Gpt => "gpt",
         }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_lowercase();
+        let by_alias = match normalized.as_str() {
+            "claude" | "anthropic" => Some(Self::Claude),
+            "gemini" | "google" => Some(Self::Gemini),
+            "grok" | "xai" => Some(Self::Grok),
+            "gpt" | "openai" | "codex" => Some(Self::Gpt),
+            _ => None,
+        };
+        by_alias
+            .or_else(|| Self::of_model(&normalized))
+            .or_else(|| Self::of_registry_identifier(&normalized))
+    }
+
+    fn of_registry_identifier(identifier: &str) -> Option<Self> {
+        let mut families = POOL_REGISTRY
+            .iter()
+            .filter(|registration| {
+                registration.pool_id == identifier
+                    || registration.driver_kind.to_lowercase() == identifier
+                    || registration.provider_instance_id.to_lowercase() == identifier
+            })
+            .map(|registration| registration.family);
+        let first = families.next()?;
+        families.all(|family| family == first).then_some(first)
     }
 
     pub fn of_model(model: &str) -> Option<Self> {
@@ -86,7 +114,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         family: ModelFamily::Gemini,
         models: &GEMINI_MODELS,
         default_model: "gemini-4-neon",
-        effort: None,
+        effort: Some(EffortOption { name: "thought_level", default_value: "high" }),
     },
     PoolRegistration {
         pool_id: "antigravity-3p",
@@ -95,7 +123,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         family: ModelFamily::Claude,
         models: &THIRD_PARTY_MODELS,
         default_model: "claude-sonnet-5-5",
-        effort: None,
+        effort: Some(EffortOption { name: "thought_level", default_value: "high" }),
     },
     PoolRegistration {
         pool_id: "cursor-grok",
@@ -164,6 +192,7 @@ impl DispatchReason {
 pub enum WaitReason {
     QualityHold,
     AllPoolsBlocked,
+    ResetUnknown,
 }
 
 impl WaitReason {
@@ -171,6 +200,7 @@ impl WaitReason {
         match self {
             Self::QualityHold => "quality_hold",
             Self::AllPoolsBlocked => "all_pools_blocked",
+            Self::ResetUnknown => "reset_unknown",
         }
     }
 }
@@ -181,7 +211,7 @@ pub enum UnavailableReason {
     IndependentReviewExcludesAll,
     AvailableModelsExcludeAll,
     NoCandidatePool,
-    NoDispatchablePool,
+    PrimaryModelUnavailable,
 }
 
 impl UnavailableReason {
@@ -191,7 +221,7 @@ impl UnavailableReason {
             Self::IndependentReviewExcludesAll => "independent_review_excludes_all",
             Self::AvailableModelsExcludeAll => "available_models_exclude_all",
             Self::NoCandidatePool => "no_candidate_pool",
-            Self::NoDispatchablePool => "no_dispatchable_pool",
+            Self::PrimaryModelUnavailable => "primary_model_unavailable",
         }
     }
 }
@@ -318,13 +348,29 @@ struct RoleFit {
     carried: Vec<&'static str>,
 }
 
-fn resolve_eligibility(profile: &RoleProfile, filters: &AssignmentFilters) -> Eligibility {
-    let require_independent = filters
+fn requires_independent_review(profile: &RoleProfile, filters: &AssignmentFilters) -> bool {
+    filters
         .require_independent_review
-        .unwrap_or(profile.role == "review");
+        .unwrap_or(profile.task_kind == "review")
+}
+
+fn dispatchable_models(fit: &RoleFit, allow_substitution: bool) -> Vec<&'static str> {
+    let mut models = fit.carried.clone();
+    if allow_substitution {
+        let registration = fit.registration;
+        for model in std::iter::once(registration.default_model).chain(registration.models.iter().copied()) {
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+    }
+    models
+}
+
+fn resolve_eligibility(profile: &RoleProfile, filters: &AssignmentFilters, quality_priority: bool) -> Eligibility {
     let excluded_family = filters
         .author_family
-        .filter(|_| require_independent)
+        .filter(|_| requires_independent_review(profile, filters))
         .and_then(ModelFamily::parse);
     let available: Option<HashSet<&str>> = filters
         .available_models
@@ -354,23 +400,30 @@ fn resolve_eligibility(profile: &RoleProfile, filters: &AssignmentFilters) -> El
     if independent.is_empty() {
         return Eligibility { pools: Vec::new(), shortfall: UnavailableReason::IndependentReviewExcludesAll };
     }
-    let pools: Vec<EligiblePool> = independent
-        .into_iter()
-        .filter_map(|fit| {
-            let mut dispatchable = fit.carried.clone();
-            if !dispatchable.contains(&fit.registration.default_model) {
-                dispatchable.push(fit.registration.default_model);
-            }
-            let model = dispatchable
-                .iter()
-                .copied()
-                .find(|model| available.as_ref().is_none_or(|set| set.contains(model)))?;
-            Some(EligiblePool {
+    let mut pools: Vec<EligiblePool> = Vec::new();
+    let mut best_fit_pool_lost_its_model = false;
+    for fit in independent {
+        let keeps_role_tier = quality_priority && Some(fit.registration.family) == primary_family;
+        let model = dispatchable_models(&fit, !keeps_role_tier)
+            .into_iter()
+            .find(|model| available.as_ref().is_none_or(|set| set.contains(model)));
+        match model {
+            Some(model) => pools.push(EligiblePool {
                 target: Target { registration: fit.registration, model },
                 substituted: fit.carried.first() != Some(&model),
-            })
-        })
-        .collect();
+            }),
+            None if profile.best_fit_pools.contains(&fit.registration.pool_id) => {
+                best_fit_pool_lost_its_model = true;
+            }
+            None => {}
+        }
+    }
+    let best_fit_pool_remains = pools
+        .iter()
+        .any(|pool| profile.best_fit_pools.contains(&pool.target.registration.pool_id));
+    if quality_priority && best_fit_pool_lost_its_model && !best_fit_pool_remains {
+        return Eligibility { pools: Vec::new(), shortfall: UnavailableReason::PrimaryModelUnavailable };
+    }
     Eligibility { pools, shortfall: UnavailableReason::AvailableModelsExcludeAll }
 }
 
@@ -399,9 +452,9 @@ fn decide(route: &Value, eligibility: &Eligibility) -> Decision {
         return Decision::Unavailable { reason: UnavailableReason::NoCandidatePool };
     };
     if candidate_flag(route, "quality_hold") {
-        return Decision::Wait {
-            seconds: candidate_wait_seconds(primary),
-            reason: WaitReason::QualityHold,
+        return match candidate_wait_seconds(primary) {
+            0 => Decision::Wait { seconds: UNKNOWN_RESET_WAIT_SECONDS, reason: WaitReason::ResetUnknown },
+            seconds => Decision::Wait { seconds, reason: WaitReason::QualityHold },
         };
     }
     if !candidate_flag(primary, "can_dispatch") {
@@ -412,7 +465,7 @@ fn decide(route: &Value, eligibility: &Eligibility) -> Decision {
             .min();
         return match shortest_wait {
             Some(seconds) => Decision::Wait { seconds, reason: WaitReason::AllPoolsBlocked },
-            None => Decision::Unavailable { reason: UnavailableReason::NoDispatchablePool },
+            None => Decision::Wait { seconds: UNKNOWN_RESET_WAIT_SECONDS, reason: WaitReason::ResetUnknown },
         };
     }
     let Some(chosen) = eligibility.find(candidate_pool_id(primary)) else {
@@ -483,11 +536,15 @@ pub fn new_route_id(now: f64) -> String {
     )
 }
 
-fn normalized_author_family(filters: &AssignmentFilters) -> Option<String> {
-    filters
-        .author_family
-        .map(|family| family.trim().to_lowercase())
-        .filter(|family| !family.is_empty())
+fn declared_author_family(filters: &AssignmentFilters) -> Result<Option<ModelFamily>> {
+    let Some(given) = filters.author_family.map(str::trim).filter(|given| !given.is_empty()) else {
+        return Ok(None);
+    };
+    ModelFamily::parse(given).map(Some).ok_or_else(|| {
+        Error::value(format!(
+            "unsupported author_family: {given}; use claude, gemini, grok or gpt, a vendor name (anthropic, google, xai, openai, codex), a model id, or an unambiguous driver kind or provider id"
+        ))
+    })
 }
 
 pub fn route_with_assignment(
@@ -506,15 +563,18 @@ pub fn route_with_assignment_at(
     filters: &AssignmentFilters,
     now: f64,
 ) -> Result<Value> {
+    let author_family = declared_author_family(filters)?;
     let no_pools = Vec::new();
     let pools = overview.get("pools").and_then(Value::as_array).unwrap_or(&no_pools);
     let profile = resolve_route_profile(request);
     let importance = resolve_route_importance(request);
-    let eligibility = resolve_eligibility(profile, filters);
+    let quality_priority = matches!(importance, "high" | "critical");
+    let eligibility = resolve_eligibility(profile, filters, quality_priority);
     let eligible_ids = eligibility.pool_ids();
 
     let mut route = recommend_route_restricted(pools, request, Some(&eligible_ids));
-    let decision = decide(&route, &eligibility);
+    let decision_route = recommend_route_with_blocked_pools(pools, request, Some(&eligible_ids));
+    let decision = decide(&decision_route, &eligibility);
     let (snapshot_age_sec, stale) = snapshot_status(overview, now);
     let assignment = Assignment {
         route_id: new_route_id(now),
@@ -524,7 +584,6 @@ pub fn route_with_assignment_at(
         stale,
     };
 
-    let author_family = normalized_author_family(filters);
     let target = assignment.decision.target();
     store.record_route_decision(&RouteDecisionRecord {
         route_id: &assignment.route_id,
@@ -535,7 +594,7 @@ pub fn route_with_assignment_at(
         decision: assignment.decision.code(),
         pool_id: target.map(|target| target.registration.pool_id),
         model: target.map(|target| target.model),
-        author_family: author_family.as_deref(),
+        author_family: author_family.map(ModelFamily::name),
         reason: assignment.decision.reason_code(),
     })?;
 
@@ -583,14 +642,14 @@ mod tests {
             require_independent_review: Some(true),
             ..AssignmentFilters::default()
         };
-        let eligibility = resolve_eligibility(&CLAUDE_ONLY_PROFILE, &filters);
+        let eligibility = resolve_eligibility(&CLAUDE_ONLY_PROFILE, &filters, false);
         assert!(eligibility.pools.is_empty());
         assert_eq!(eligibility.shortfall, UnavailableReason::IndependentReviewExcludesAll);
     }
 
     #[test]
     fn role_without_any_pool_carrying_its_model_reports_its_own_reason() {
-        let eligibility = resolve_eligibility(&THIRD_PARTY_ONLY_FABLE_PROFILE, &AssignmentFilters::default());
+        let eligibility = resolve_eligibility(&THIRD_PARTY_ONLY_FABLE_PROFILE, &AssignmentFilters::default(), false);
         assert!(eligibility.pools.is_empty());
         assert_eq!(eligibility.shortfall, UnavailableReason::NoPoolCarriesRoleModel);
     }
@@ -598,7 +657,7 @@ mod tests {
     #[test]
     fn every_role_has_an_eligible_pool_without_filters() {
         for profile in &ROLE_PROFILES {
-            let eligibility = resolve_eligibility(profile, &AssignmentFilters::default());
+            let eligibility = resolve_eligibility(profile, &AssignmentFilters::default(), false);
             assert!(!eligibility.pools.is_empty(), "{}", profile.role);
         }
     }

@@ -226,6 +226,13 @@ fn error_response(status: u16, message: &str) -> Response {
     json_response(status, &json!({"error": message}))
 }
 
+fn route_error(error: Error) -> Response {
+    if error.kind == "ValueError" {
+        return error_response(400, &error.message);
+    }
+    internal_error(error)
+}
+
 fn internal_error(error: Error) -> Response {
     error_response(500, &scrub_text(&error.describe()))
 }
@@ -584,7 +591,7 @@ fn handle_get<R>(context: &ServerContext, request: &Request<R>) -> Reply<Respons
                     require_independent_review,
                 },
             )
-            .map_err(internal_error)?;
+            .map_err(route_error)?;
             let payload = if compact { compact_route(&route) } else { route };
             Ok(json_response(200, &payload))
         }

@@ -249,10 +249,15 @@ fn available_models_limits_targets_and_marks_substitution() {
 
     let neon_only = models(&["gemini-4-neon"]);
     let filters = AssignmentFilters { available_models: Some(&neon_only), ..AssignmentFilters::default() };
-    let fallback_pool = route(&store, &all_surge(), "bug-fix", None, &filters);
+    let fallback_pool = route(&store, &all_surge(), "bug-fix", Some("normal"), &filters);
     assert_eq!(candidate_pool_ids(&fallback_pool), vec!["antigravity-gemini"]);
     assert_eq!(fallback_pool["assignment"]["target"]["model"], "gemini-4-neon");
     assert_eq!(fallback_pool["assignment"]["reason"], "model_substituted");
+
+    let quality_bug_fix = route(&store, &all_surge(), "bug-fix", None, &filters);
+    assert_eq!(quality_bug_fix["assignment"]["decision"], "unavailable");
+    assert_eq!(quality_bug_fix["assignment"]["reason"], "primary_model_unavailable");
+    assert!(quality_bug_fix["assignment"]["target"].is_null());
 }
 
 #[test]
@@ -281,7 +286,7 @@ fn registry_defaults_apply_without_available_models() {
     assert_eq!(target["driver_kind"], "antigravity");
     assert_eq!(target["provider_instance_id"], "antigravity");
     assert_eq!(target["model"], "gemini-4-neon");
-    assert_eq!(target["options"], json!({}));
+    assert_eq!(target["options"], json!({"thought_level": "high"}));
 }
 
 #[test]
@@ -487,7 +492,10 @@ fn unobserved_pools_without_quota_report_unavailable_or_wait() {
     let (_directory, store) = open_store();
     let blocked = overview(vec![("claude", cooldown(600.0))]);
     let result = route(&store, &blocked, "feature", Some("normal"), &AssignmentFilters::default());
-    assert_ne!(result["assignment"]["decision"], "dispatch");
+    assert_eq!(result["assignment"]["decision"], "wait");
+    assert_eq!(result["assignment"]["reason"], "all_pools_blocked");
+    assert_eq!(result["assignment"]["wait_seconds"], 600);
+    assert!(result["assignment"]["target"].is_null());
     let empty = json!({"ts": NOW, "pools": []});
     let result = route(&store, &empty, "feature", None, &AssignmentFilters::default());
     assert_eq!(result["assignment"]["decision"], "unavailable");
@@ -603,7 +611,11 @@ fn mcp_explicit_independence_flag_applies_to_any_role() {
         &context,
         json!({"role": "feature", "author_family": "claude", "require_independent_review": true}),
     ));
-    assert_eq!(result["assignment"]["decision"], "unavailable");
+    assert_eq!(result["assignment"]["decision"], "wait");
+    assert_eq!(result["assignment"]["reason"], "reset_unknown");
+    assert!(result["assignment"]["target"].is_null());
+    let unrestricted = payload(&call(&context, json!({"role": "feature"})));
+    assert_eq!(unrestricted["assignment"]["target"]["pool_id"], "claude");
 }
 
 #[test]
@@ -657,4 +669,242 @@ fn daemon_route_endpoint_returns_assignment_with_filters() {
 
     let bad_flag = request(server.address, "GET", "/api/route?require_independent_review=maybe", &headers, None);
     assert_eq!(bad_flag.status, 400);
+}
+
+fn blocked_without_known_reset() -> Value {
+    json!({"mode": "COOLDOWN", "operating_mode": "ECONOMY", "can_dispatch": false, "wait_seconds": 0})
+}
+
+fn family_of_pool(pool_id: &str) -> &'static str {
+    match pool_id {
+        "claude" | "antigravity-3p" => "claude",
+        "antigravity-gemini" => "gemini",
+        "cursor-grok" => "grok",
+        other => panic!("unknown pool {other}"),
+    }
+}
+
+fn dispatched_pool(result: &Value) -> &str {
+    result["assignment"]["target"]["pool_id"].as_str().unwrap()
+}
+
+#[test]
+fn author_family_accepts_model_ids_driver_kinds_provider_ids_and_vendor_aliases() {
+    let (_directory, store) = open_store();
+    let spellings = [
+        ("claude-sonnet-5-5", "claude"),
+        ("claude-opus-5-5", "claude"),
+        ("claudeAgent", "claude"),
+        ("anthropic", "claude"),
+        ("Anthropic", "claude"),
+        ("antigravity-3p", "claude"),
+        ("gemini-4-neon", "gemini"),
+        ("google", "gemini"),
+        ("antigravity-gemini", "gemini"),
+        ("grok-4.7", "grok"),
+        ("xai", "grok"),
+        ("cursor", "grok"),
+    ];
+    for (spelling, family) in spellings {
+        let filters = AssignmentFilters { author_family: Some(spelling), ..AssignmentFilters::default() };
+        let result = route(&store, &all_surge(), "review", None, &filters);
+        assert_eq!(result["assignment"]["decision"], "dispatch", "{spelling}");
+        for pool_id in candidate_pool_ids(&result) {
+            assert_ne!(family_of_pool(&pool_id), family, "{spelling} reached {pool_id}");
+        }
+        let stored = store
+            .load_route_decision(result["assignment"]["route_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["author_family"], family, "{spelling}");
+    }
+}
+
+#[test]
+fn author_family_that_names_no_known_family_is_rejected() {
+    let (_directory, store) = open_store();
+    for spelling in ["claud", "wizard", "claudee", "antigravity", "gpt5x"] {
+        let filters = AssignmentFilters { author_family: Some(spelling), ..AssignmentFilters::default() };
+        let error = route_with_assignment_at(&store, &all_surge(), &request_for("review", None), &filters, NOW)
+            .expect_err(spelling);
+        assert_eq!(error.kind, "ValueError", "{spelling}");
+        assert!(error.message.contains("author_family"), "{}", error.message);
+        assert!(error.message.contains(spelling), "{}", error.message);
+    }
+    let blank = AssignmentFilters { author_family: Some("  "), ..AssignmentFilters::default() };
+    assert!(route_with_assignment_at(&store, &all_surge(), &request_for("review", None), &blank, NOW).is_ok());
+}
+
+#[test]
+fn mcp_rejects_unknown_author_family_and_documents_the_accepted_values() {
+    let (_directory, context, _store) = mcp_context(["surge", "surge", "surge", "surge"]);
+    let response = call(&context, json!({"role": "review", "author_family": "claud"}));
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("author_family"));
+    let accepted = payload(&call(&context, json!({"role": "review", "author_family": "claude-sonnet-5-5"})));
+    assert_ne!(accepted["assignment"]["target"]["pool_id"], "claude");
+
+    let route_tool = tools()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "annona_route")
+        .cloned()
+        .unwrap();
+    let description = route_tool["inputSchema"]["properties"]["author_family"]["description"].as_str().unwrap();
+    for family in ["claude", "gemini", "grok", "gpt"] {
+        assert!(description.contains(family), "{description}");
+    }
+}
+
+#[test]
+fn daemon_route_endpoint_rejects_unknown_author_family_with_400() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = start_server(
+        test_config(directory.path()),
+        scenario_collector(["surge", "surge", "surge", "surge"]),
+        TOKEN,
+        None,
+    );
+    let headers = vec![("Authorization", "Bearer secret-tok")];
+    let rejected = request(server.address, "GET", "/api/route?role=review&author_family=claud", &headers, None);
+    assert_eq!(rejected.status, 400);
+    assert!(rejected.json()["error"].as_str().unwrap().contains("author_family"));
+    let accepted = request(server.address, "GET", "/api/route?role=review&author_family=anthropic", &headers, None);
+    assert_eq!(accepted.status, 200);
+    assert_ne!(dispatched_pool(&accepted.json()), "claude");
+}
+
+#[test]
+fn every_eligible_pool_cooling_down_waits_for_the_shortest_recovery() {
+    let (_directory, store) = open_store();
+    let all_cooling = overview(vec![
+        ("claude", cooldown(900.0)),
+        ("antigravity-3p", cooldown(600.0)),
+        ("antigravity-gemini", cooldown(1200.0)),
+        ("cursor-grok", cooldown(1500.0)),
+    ]);
+    for importance in [None, Some("normal")] {
+        let result = route(&store, &all_cooling, "feature", importance, &AssignmentFilters::default());
+        let assignment = &result["assignment"];
+        assert_eq!(assignment["decision"], "wait", "{importance:?}");
+        assert_eq!(assignment["reason"], "all_pools_blocked", "{importance:?}");
+        assert_eq!(assignment["wait_seconds"], 600, "{importance:?}");
+        assert!(assignment["target"].is_null());
+        assert!(assignment["fallback"].is_null());
+    }
+    let independent = route(&store, &all_cooling, "review", None, &claude_author());
+    assert_eq!(independent["assignment"]["decision"], "wait");
+    assert_eq!(independent["assignment"]["wait_seconds"], 1200);
+    let cooling_in_excluded_family_only = overview(vec![("claude", cooldown(300.0)), ("antigravity-3p", cooldown(300.0))]);
+    let nothing_eligible = route(&store, &cooling_in_excluded_family_only, "review", None, &claude_author());
+    assert_eq!(nothing_eligible["assignment"]["decision"], "unavailable");
+    assert_eq!(nothing_eligible["assignment"]["reason"], "no_candidate_pool");
+}
+
+#[test]
+fn blocked_pools_with_unknown_recovery_wait_the_minimum_instead_of_zero() {
+    let (_directory, store) = open_store();
+    let unknown = blocked_without_known_reset();
+    let held = overview(vec![("claude", unknown.clone()), ("antigravity-3p", unknown.clone())]);
+    let critical = route(&store, &held, "bug-fix", Some("critical"), &AssignmentFilters::default());
+    assert_eq!(critical["assignment"]["decision"], "wait");
+    assert_eq!(critical["assignment"]["reason"], "reset_unknown");
+    assert_eq!(critical["assignment"]["wait_seconds"], 300);
+    let routine = route(&store, &held, "feature", None, &AssignmentFilters::default());
+    assert_eq!(routine["assignment"]["decision"], "wait");
+    assert_eq!(routine["assignment"]["reason"], "reset_unknown");
+    assert_eq!(routine["assignment"]["wait_seconds"], 300);
+}
+
+#[test]
+fn registered_models_beyond_the_role_recommendation_can_be_dispatched() {
+    let (_directory, store) = open_store();
+    let cases: [(&str, &str, &str, &str); 5] = [
+        ("feature", "claude-opus-5-5", "claude", "claude-opus-5-5"),
+        ("feature", "claude-haiku-5-5", "claude", "claude-haiku-5-5"),
+        ("swarm", "gemini-4-carbon", "antigravity-gemini", "gemini-4-carbon"),
+        ("swarm", "gemini-4-hydrogen", "antigravity-gemini", "gemini-4-hydrogen"),
+        ("swarm", "gemini-pro-orchestrator-neon", "antigravity-gemini", "gemini-pro-orchestrator-neon"),
+    ];
+    for (role, available, pool_id, model) in cases {
+        let only = vec![available.to_string()];
+        let filters = AssignmentFilters { available_models: Some(&only), ..AssignmentFilters::default() };
+        let result = route(&store, &all_surge(), role, None, &filters);
+        let assignment = &result["assignment"];
+        assert_eq!(assignment["decision"], "dispatch", "{available}");
+        assert_eq!(assignment["target"]["pool_id"], pool_id, "{available}");
+        assert_eq!(assignment["target"]["model"], model, "{available}");
+        assert_eq!(assignment["reason"], "model_substituted", "{available}");
+    }
+}
+
+#[test]
+fn quality_work_never_downgrades_the_primary_model_to_a_lower_tier() {
+    let (_directory, store) = open_store();
+    let sonnet_only = vec!["claude-sonnet-5-5".to_string()];
+    let filters = AssignmentFilters { available_models: Some(&sonnet_only), ..AssignmentFilters::default() };
+    let critical = route(&store, &all_surge(), "strongest-judgment", None, &filters);
+    assert_eq!(critical["assignment"]["decision"], "unavailable");
+    assert_eq!(critical["assignment"]["reason"], "primary_model_unavailable");
+    assert!(critical["assignment"]["target"].is_null());
+
+    let haiku_only = vec!["claude-haiku-5-5".to_string()];
+    let filters = AssignmentFilters { available_models: Some(&haiku_only), ..AssignmentFilters::default() };
+    let high = route(&store, &all_surge(), "bug-fix", None, &filters);
+    assert_eq!(high["assignment"]["reason"], "primary_model_unavailable");
+    let explicit_high = route(&store, &all_surge(), "feature", Some("high"), &filters);
+    assert_eq!(explicit_high["assignment"]["reason"], "primary_model_unavailable");
+
+    let routine = route(&store, &all_surge(), "feature", Some("normal"), &filters);
+    assert_eq!(routine["assignment"]["target"]["model"], "claude-haiku-5-5");
+    assert_eq!(routine["assignment"]["reason"], "model_substituted");
+
+    let opus_only = vec!["claude-opus-5-5".to_string()];
+    let filters = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
+    let listed_alternate = route(&store, &all_surge(), "strongest-judgment", None, &filters);
+    assert_eq!(listed_alternate["assignment"]["target"]["model"], "claude-opus-5-5");
+    assert_eq!(listed_alternate["assignment"]["reason"], "model_substituted");
+}
+
+#[test]
+fn every_review_task_kind_role_requires_an_independent_family_by_default() {
+    let (_directory, store) = open_store();
+    for role in ["review", "thermos", "interrogate"] {
+        let result = route(&store, &all_surge(), role, None, &claude_author());
+        assert_eq!(result["assignment"]["decision"], "dispatch", "{role}");
+        let family = family_of_pool(dispatched_pool(&result));
+        assert_ne!(family, "claude", "{role}");
+        for pool_id in candidate_pool_ids(&result) {
+            assert_ne!(family_of_pool(&pool_id), "claude", "{role} listed {pool_id}");
+        }
+        let opted_out = AssignmentFilters {
+            author_family: Some("claude"),
+            require_independent_review: Some(false),
+            ..AssignmentFilters::default()
+        };
+        let relaxed = route(&store, &all_surge(), role, None, &opted_out);
+        assert!(candidate_pool_ids(&relaxed).contains(&"claude".to_string()), "{role}");
+    }
+    let claude_only = overview(vec![("claude", surge()), ("antigravity-3p", surge())]);
+    let thermos = route(&store, &claude_only, "thermos", None, &claude_author());
+    assert_eq!(thermos["assignment"]["decision"], "unavailable");
+}
+
+#[test]
+fn antigravity_targets_carry_the_thought_level_option() {
+    let (_directory, store) = open_store();
+    let third_party = overview(vec![
+        ("claude", cooldown(900.0)),
+        ("antigravity-3p", surge()),
+        ("antigravity-gemini", surge()),
+        ("cursor-grok", surge()),
+    ]);
+    let result = route(&store, &third_party, "bug-fix", None, &AssignmentFilters::default());
+    assert_eq!(dispatched_pool(&result), "antigravity-3p");
+    assert_eq!(result["assignment"]["target"]["options"], json!({"thought_level": "high"}));
+
+    let gemini = overview(vec![("antigravity-gemini", surge())]);
+    let result = route(&store, &gemini, "swarm", None, &AssignmentFilters::default());
+    assert_eq!(result["assignment"]["target"]["options"], json!({"thought_level": "high"}));
 }

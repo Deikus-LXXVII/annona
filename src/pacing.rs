@@ -1151,6 +1151,23 @@ pub fn recommend_route_restricted(
     request: &RouteRequest,
     eligible_pools: Option<&HashSet<String>>,
 ) -> Value {
+    build_route(pools, request, eligible_pools, false)
+}
+
+pub fn recommend_route_with_blocked_pools(
+    pools: &[Value],
+    request: &RouteRequest,
+    eligible_pools: Option<&HashSet<String>>,
+) -> Value {
+    build_route(pools, request, eligible_pools, true)
+}
+
+fn build_route(
+    pools: &[Value],
+    request: &RouteRequest,
+    eligible_pools: Option<&HashSet<String>>,
+    keep_blocked_pools: bool,
+) -> Value {
     let profile = resolve_profile(request);
     let importance = effective_importance(profile, request);
     let quality_priority = matches!(importance, "high" | "critical");
@@ -1166,7 +1183,7 @@ pub fn recommend_route_restricted(
         }
     }
 
-    let include_blocked = urgency == "high" || quality_priority;
+    let include_blocked = keep_blocked_pools || urgency == "high" || quality_priority;
     let mut candidates: Vec<Candidate> = Vec::new();
     for (rank_index, pool_id) in profile.all_pools.iter().enumerate() {
         let Some(pool) = by_id.get(pool_id) else {

@@ -209,3 +209,43 @@ fn mcp_forwards_role_and_importance_over_the_daemon_socket() {
     let verbose = call(&context, "annona_route", json!({"role": "thermos", "verbose": true}));
     assert_eq!(verbose["pstack_skill"], "thermos");
 }
+
+#[test]
+fn mcp_forwards_assignment_filters_over_the_daemon_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let failing: Arc<annona::collectors::CollectorFn> =
+        Arc::new(|_config, _store, _probe| Err(annona::error::Error::runtime("direct collector must not run")));
+    let server = start_socket_server_with(
+        directory.path(),
+        "",
+        scenario_collector(["surge", "surge", "surge", "surge"]),
+    );
+    let context = McpContext::new(test_config(directory.path())).with_collector(failing);
+
+    let unrestricted = call(&context, "annona_route", json!({"role": "review"}));
+    assert_eq!(unrestricted["assignment"]["target"]["pool_id"], "cursor-grok");
+
+    let authored = call(&context, "annona_route", json!({"role": "review", "author_family": "grok-4.7"}));
+    assert_ne!(authored["assignment"]["target"]["pool_id"], "cursor-grok");
+    let route_id = authored["assignment"]["route_id"].as_str().unwrap();
+    let stored = server._server.store.load_route_decision(route_id).unwrap().unwrap();
+    assert_eq!(stored["author_family"], "grok");
+
+    let narrowed = call(
+        &context,
+        "annona_route",
+        json!({"role": "review", "available_models": ["gemini-4-neon"]}),
+    );
+    assert_eq!(narrowed["assignment"]["target"]["model"], "gemini-4-neon");
+
+    let independent = call(
+        &context,
+        "annona_route",
+        json!({"role": "feature", "author_family": "claude", "require_independent_review": true}),
+    );
+    assert_eq!(independent["assignment"]["decision"], "dispatch");
+    assert_ne!(independent["assignment"]["target"]["pool_id"], "claude");
+    assert_ne!(independent["assignment"]["target"]["pool_id"], "antigravity-3p");
+    let implicit = call(&context, "annona_route", json!({"role": "feature", "author_family": "claude"}));
+    assert_eq!(implicit["assignment"]["target"]["pool_id"], "claude");
+}
