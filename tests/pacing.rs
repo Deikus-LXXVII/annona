@@ -517,15 +517,15 @@ fn candidate_ids(route: &Value) -> Vec<&str> {
 #[test]
 fn every_pstack_role_resolves_its_profile() {
     let expected = [
-        ("feature", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p"]),
-        ("refactoring", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p"]),
+        ("feature", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p", "antigravity-gemini"]),
+        ("refactoring", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p", "antigravity-gemini"]),
         ("bug-fix", "code", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
         ("perf-issue", "code", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
         ("hillclimb", "code", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
         ("judgment", "architecture", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
         ("strongest-judgment", "architecture", "strongest", "fable", "critical", vec!["claude", "antigravity-3p"]),
         ("thermos", "review", "default", "opus", "high", vec!["claude", "antigravity-3p"]),
-        ("no-comments", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p"]),
+        ("no-comments", "code", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p", "antigravity-gemini"]),
         ("swarm", "general", "worker", "sonnet", "normal", vec!["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"]),
         ("arena", "general", "panel", "panel", "high", vec!["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"]),
         ("interrogate", "review", "panel", "panel", "high", vec!["claude", "antigravity-3p", "antigravity-gemini", "cursor-grok"]),
@@ -546,6 +546,7 @@ fn every_pstack_role_resolves_its_profile() {
         assert_eq!(profile.default_importance, importance, "{role}");
         assert_eq!(profile.best_fit_pools, best_fit.as_slice(), "{role}");
         assert!(profile.best_fit_pools.iter().all(|pool_id| profile.all_pools.contains(pool_id)), "{role}");
+        assert_eq!(&profile.all_pools[..profile.best_fit_pools.len()], profile.best_fit_pools, "{role} best_fit prefix");
         let route = recommend_route(&pools, &request("general", Some(role), None));
         assert_eq!(route["role"], role);
         assert_eq!(route["task_kind"], task_kind, "{role}");
@@ -560,15 +561,17 @@ fn every_pstack_role_resolves_its_profile() {
 
 #[test]
 fn role_recommended_models_and_skills_follow_pstack_release() {
+    let feature = role_profile("feature").unwrap();
+    assert_eq!(feature.recommended_models, ["claude-sonnet-5-5", "gemini-helium"]);
     let swarm = role_profile("swarm").unwrap();
-    assert_eq!(swarm.recommended_models, ["claude-sonnet-5-5", "gemini-4-neon"]);
+    assert_eq!(swarm.recommended_models, ["claude-sonnet-5-5", "gemini-helium", "gemini-4-neon"]);
     assert_eq!(swarm.pstack_skill, "swarm");
     assert_eq!(role_profile("strongest-judgment").unwrap().recommended_models, ["claude-fable-5-2", "claude-opus-5-5"]);
     assert_eq!(role_profile("thermos").unwrap().pstack_skill, "thermos");
     assert_eq!(role_profile("no-comments").unwrap().pstack_skill, "no-comments");
     assert_eq!(role_profile("review").unwrap().pstack_skill, "change-review");
     assert_eq!(role_profile("research").unwrap().pstack_skill, "web-research");
-    assert_eq!(role_profile("arena").unwrap().recommended_models.len(), 5);
+    assert_eq!(role_profile("arena").unwrap().recommended_models.len(), 6);
     assert!(role_profile("banana").is_none());
 }
 
@@ -625,8 +628,6 @@ fn importance_resolution_prefers_explicit_then_role_default_then_urgency() {
 fn critical_work_stays_on_claude_in_conserve_even_when_gemini_surges() {
     let pools = four_pools(&conserve(), &conserve(), &surge(), &observe_only());
     let cases = [
-        ("code", None, Some("critical")),
-        ("code", None, Some("high")),
         ("code", Some("bug-fix"), None),
         ("code", Some("perf-issue"), None),
         ("code", Some("hillclimb"), None),
@@ -658,15 +659,36 @@ fn critical_work_stays_on_claude_in_conserve_even_when_gemini_surges() {
             .unwrap();
         assert_eq!(gemini["model_fit"], "fallback", "{label}");
     }
+
+    for importance in ["high", "critical"] {
+        let sonnet_route = recommend_route(&pools, &request("code", None, Some(importance)));
+        assert_eq!(sonnet_route["recommended"]["pool_id"], "antigravity-gemini", "{importance}");
+        assert_eq!(sonnet_route["recommended"]["model_fit"], "best_fit", "{importance}");
+        assert_eq!(sonnet_route["offload_suppressed"], false, "{importance}");
+        assert_eq!(sonnet_route["offloaded_from"], "claude", "{importance}");
+    }
+
+    let grok_surging = four_pools(&conserve(), &conserve(), &conserve(), &surge());
+    for importance in ["high", "critical"] {
+        let held_sonnet = recommend_route(&grok_surging, &request("code", None, Some(importance)));
+        assert_eq!(held_sonnet["recommended"]["pool_id"], "claude", "{importance}");
+        assert_eq!(held_sonnet["recommended"]["model_fit"], "best_fit", "{importance}");
+        assert_eq!(held_sonnet["offload_suppressed"], true, "{importance}");
+        assert!(held_sonnet["offload_suppressed_reason"].as_str().unwrap().contains("cursor-grok"));
+    }
 }
 
 #[test]
 fn critical_work_ignores_gemini_burn_and_standard_surplus() {
     for surplus in [burn(), standard()] {
         let pools = four_pools(&conserve(), &conserve(), &surplus, &surplus);
-        let route = recommend_route(&pools, &request("code", None, Some("critical")));
+        let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some("critical")));
         assert_eq!(route["recommended"]["pool_id"], "claude");
         assert_eq!(route["offload_suppressed"], true);
+        let feature_all_conserve = four_pools(&conserve(), &conserve(), &conserve(), &surplus);
+        let feature = recommend_route(&feature_all_conserve, &request("code", None, Some("critical")));
+        assert_eq!(feature["recommended"]["pool_id"], "claude");
+        assert_eq!(feature["offload_suppressed"], true);
     }
 }
 
@@ -674,7 +696,7 @@ fn critical_work_ignores_gemini_burn_and_standard_surplus() {
 fn same_family_relief_moves_critical_code_to_third_party_pool() {
     for relief in [burn(), surge(), standard()] {
         let pools = four_pools(&conserve(), &relief, &surge(), &observe_only());
-        let route = recommend_route(&pools, &request("code", None, Some("critical")));
+        let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some("critical")));
         assert_eq!(route["recommended"]["pool_id"], "antigravity-3p");
         assert_eq!(route["recommended"]["model_fit"], "best_fit");
         assert_eq!(route["offload_suppressed"], false);
@@ -684,13 +706,19 @@ fn same_family_relief_moves_critical_code_to_third_party_pool() {
         assert_eq!(route["offloaded_from"], "claude");
         assert_ne!(route["recommended"]["pool_id"], "antigravity-gemini");
     }
+    let feature_pools = four_pools(&conserve(), &conserve(), &surge(), &observe_only());
+    let feature_route = recommend_route(&feature_pools, &request("code", None, Some("critical")));
+    assert_eq!(feature_route["recommended"]["pool_id"], "antigravity-gemini");
+    assert_eq!(feature_route["recommended"]["model_fit"], "best_fit");
+    assert_eq!(feature_route["offload_suppressed"], false);
+    assert_eq!(feature_route["offloaded_from"], "claude");
 }
 
 #[test]
 fn both_claude_pools_in_cooldown_hold_instead_of_downgrading() {
     let pools = four_pools(&cooldown(3000.0), &cooldown(1200.0), &surge(), &observe_only());
     for importance in ["critical", "high"] {
-        let route = recommend_route(&pools, &request("code", None, Some(importance)));
+        let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some(importance)));
         assert_eq!(route["recommended"]["pool_id"], "antigravity-3p", "{importance}");
         assert_eq!(route["recommended"]["can_dispatch"], false);
         assert_eq!(route["recommended"]["model_fit"], "best_fit");
@@ -707,6 +735,14 @@ fn both_claude_pools_in_cooldown_hold_instead_of_downgrading() {
         assert_eq!(gemini["can_dispatch"], true);
         assert!(ids.iter().position(|id| *id == "antigravity-gemini").unwrap() > 0);
     }
+
+    let all_best_fit_cooling = four_pools(&cooldown(3000.0), &cooldown(1200.0), &cooldown(900.0), &surge());
+    let held_feature = recommend_route(&all_best_fit_cooling, &request("code", None, Some("critical")));
+    assert_eq!(held_feature["recommended"]["pool_id"], "antigravity-gemini");
+    assert_eq!(held_feature["recommended"]["wait_seconds"], 900);
+    assert_eq!(held_feature["quality_hold"], true);
+    assert_eq!(held_feature["offload_suppressed"], true);
+    assert!(held_feature["offload_suppressed_reason"].as_str().unwrap().contains("cursor-grok"));
 }
 
 #[test]
@@ -751,13 +787,17 @@ fn routine_code_still_offloads_to_surplus_gemini() {
         let pools = four_pools(&claude_state, &cooldown(2400.0), &surge(), &observe_only());
         let route = recommend_route(&pools, &request("code", None, None));
         assert_eq!(route["recommended"]["pool_id"], "antigravity-gemini");
-        assert_eq!(route["recommended"]["model_fit"], "fallback");
+        assert_eq!(route["recommended"]["model_fit"], "best_fit");
         assert_eq!(route["quality_priority"], false);
         assert_eq!(route["offload_suppressed"], false);
         assert_eq!(route["quality_hold"], false);
         assert_eq!(route["offloaded_from"], "claude");
         assert!(route["offload_reason"].as_str().unwrap().contains("antigravity-gemini"));
         assert!(route["routing_guidance"].as_str().unwrap().contains("importance=normal"));
+
+        let routine_opus = recommend_route(&pools, &request("code", Some("bug-fix"), Some("normal")));
+        assert_eq!(routine_opus["recommended"]["pool_id"], "antigravity-gemini");
+        assert_eq!(routine_opus["recommended"]["model_fit"], "fallback");
     }
 }
 
@@ -812,11 +852,18 @@ fn quality_work_with_no_dispatchable_pool_reports_blocked_primary() {
 #[test]
 fn dispatchable_best_fit_wins_over_higher_scoring_fallback() {
     let pools = four_pools(&standard(), &conserve(), &surge(), &surge());
-    let route = recommend_route(&pools, &request("code", None, Some("critical")));
+    let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some("critical")));
     assert_eq!(route["recommended"]["pool_id"], "claude");
     assert_eq!(route["offload_suppressed"], false);
     let ids = candidate_ids(&route);
     assert_eq!(&ids[..2], ["claude", "antigravity-3p"]);
+
+    let feature_pools = four_pools(&standard(), &conserve(), &conserve(), &surge());
+    let feature_route = recommend_route(&feature_pools, &request("code", None, Some("critical")));
+    assert_eq!(feature_route["recommended"]["pool_id"], "claude");
+    assert_eq!(feature_route["offload_suppressed"], false);
+    let feature_ids = candidate_ids(&feature_route);
+    assert_eq!(&feature_ids[..3], ["claude", "antigravity-3p", "antigravity-gemini"]);
 }
 
 #[test]

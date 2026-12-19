@@ -85,6 +85,16 @@ impl ModelFamily {
 pub struct EffortOption {
     pub name: &'static str,
     pub default_value: &'static str,
+    pub model_overrides: &'static [(&'static str, &'static str)],
+}
+
+impl EffortOption {
+    pub fn value_for_model(&self, model: &str) -> &'static str {
+        self.model_overrides
+            .iter()
+            .find_map(|(candidate, value)| (*candidate == model).then_some(*value))
+            .unwrap_or(self.default_value)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,7 +116,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         family: ModelFamily::Claude,
         models: &CLAUDE_MODELS,
         default_model: "claude-sonnet-5-5",
-        effort: Some(EffortOption { name: "effort", default_value: "high" }),
+        effort: Some(EffortOption { name: "effort", default_value: "high", model_overrides: &[] }),
     },
     PoolRegistration {
         pool_id: "antigravity-gemini",
@@ -115,7 +125,11 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         family: ModelFamily::Gemini,
         models: &GEMINI_MODELS,
         default_model: "gemini-4-neon",
-        effort: Some(EffortOption { name: "thought_level", default_value: "high" }),
+        effort: Some(EffortOption {
+            name: "thought_level",
+            default_value: "high",
+            model_overrides: &[("gemini-helium", "xhigh")],
+        }),
     },
     PoolRegistration {
         pool_id: "antigravity-3p",
@@ -124,7 +138,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         family: ModelFamily::Claude,
         models: &THIRD_PARTY_MODELS,
         default_model: "claude-sonnet-5-5",
-        effort: Some(EffortOption { name: "thought_level", default_value: "high" }),
+        effort: Some(EffortOption { name: "thought_level", default_value: "high", model_overrides: &[] }),
     },
     PoolRegistration {
         pool_id: "cursor-grok",
@@ -133,7 +147,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         family: ModelFamily::Grok,
         models: &["grok-4.7"],
         default_model: "grok-4.7",
-        effort: Some(EffortOption { name: "reasoning", default_value: "high" }),
+        effort: Some(EffortOption { name: "reasoning", default_value: "high", model_overrides: &[] }),
     },
 ];
 
@@ -158,7 +172,7 @@ impl Target {
     pub fn to_value(self) -> Value {
         let mut options = Map::new();
         if let Some(effort) = &self.registration.effort {
-            options.insert(effort.name.to_string(), Value::from(effort.default_value));
+            options.insert(effort.name.to_string(), Value::from(effort.value_for_model(self.model)));
         }
         json!({
             "pool_id": self.registration.pool_id,
@@ -450,7 +464,7 @@ fn resolve_eligibility(profile: &RoleProfile, importance: &str, filters: &Assign
                     .find(|model| available.as_ref().is_none_or(|set| set.contains(model)))?;
                 Some(EligiblePool {
                     target: Target { registration: fit.registration, model },
-                    substituted: !quality_priority && fit.carried.first() != Some(&model),
+                    substituted: !quality_priority && !fit.carried.contains(&model),
                 })
             })
             .collect()
@@ -769,6 +783,12 @@ mod tests {
                 assert_eq!(ModelFamily::of_model(model), Some(registration.family), "{model}");
             }
             assert!(registration.models.contains(&registration.default_model));
+            if let Some(effort) = &registration.effort {
+                for (model, value) in effort.model_overrides {
+                    assert!(registration.models.contains(model), "override {model} missing from {}", registration.pool_id);
+                    assert!(!value.is_empty(), "empty effort override for {model}");
+                }
+            }
         }
     }
 }

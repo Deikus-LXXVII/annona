@@ -803,3 +803,32 @@ fn plan_never_reserves_a_model_outside_the_roles_allowed_set() {
     let routine = store.find_reservation(&route_id(&entries[3])).unwrap().expect("routine reservation");
     assert_eq!(routine.model, "gemini-4-hydrogen");
 }
+
+#[test]
+fn plan_reserves_gemini_helium_with_xhigh_and_enforces_three_slot_ceiling() {
+    let (_directory, store) = open_store();
+    let request = PlanRequest::from_value(&json!({
+        "tasks": [
+            {"key": "f1", "role": "feature", "importance": "high"},
+            {"key": "f2", "role": "refactoring", "importance": "high"},
+            {"key": "f3", "role": "no-comments", "importance": "high"},
+            {"key": "f4", "role": "feature", "importance": "high"},
+        ],
+        "available_models": ["gemini-helium"],
+    }))
+    .unwrap();
+    let result = plan(&store, &all_surge(), &request, NOW);
+    assert_eq!(decisions(&result), ["start_now", "start_now", "start_now", "queue"]);
+    let entries = result["plan"].as_array().unwrap();
+    for entry in &entries[..3] {
+        assert_eq!(entry["assignment"]["target"]["pool_id"], "antigravity-gemini");
+        assert_eq!(entry["assignment"]["target"]["model"], "gemini-helium");
+        assert_eq!(entry["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+        let reserved = store.find_reservation(&route_id(entry)).unwrap().expect("helium reservation");
+        assert_eq!(reserved.pool_id, "antigravity-gemini");
+        assert_eq!(reserved.model, "gemini-helium");
+    }
+    assert_eq!(entries[3]["reason"], "pool_limit");
+    assert_eq!(result["active_counts"]["antigravity-gemini"], 3);
+    assert_eq!(result["limits"]["antigravity-gemini"], 3);
+}

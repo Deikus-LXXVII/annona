@@ -286,10 +286,15 @@ fn registry_defaults_apply_without_available_models() {
     assert_eq!(grok["assignment"]["skill"], "web-research");
 
     let gemini = overview(vec![("antigravity-gemini", surge())]);
-    let neon = route(&store, &gemini, "swarm", None, &AssignmentFilters::default());
-    let target = &neon["assignment"]["target"];
+    let helium = route(&store, &gemini, "swarm", None, &AssignmentFilters::default());
+    let target = &helium["assignment"]["target"];
     assert_eq!(target["driver_kind"], "antigravity");
     assert_eq!(target["provider_instance_id"], "antigravity");
+    assert_eq!(target["model"], "gemini-helium");
+    assert_eq!(target["options"], json!({"thought_level": "xhigh"}));
+
+    let neon = route(&store, &gemini, "review", None, &AssignmentFilters::default());
+    let target = &neon["assignment"]["target"];
     assert_eq!(target["model"], "gemini-4-neon");
     assert_eq!(target["options"], json!({"thought_level": "high"}));
 }
@@ -499,7 +504,27 @@ fn quality_first_behavior_survives_assignment() {
     assert_eq!(normal["assignment"]["decision"], "dispatch");
     let critical_feature = route(&store, &relief, "feature", Some("critical"), &AssignmentFilters::default());
     assert_eq!(critical_feature["assignment"]["target"]["pool_id"], "antigravity-3p");
-    assert_eq!(critical_feature["assignment"]["fallback"]["pool_id"], "claude");
+    assert_eq!(critical_feature["assignment"]["fallback"]["pool_id"], "antigravity-gemini");
+    assert_eq!(critical_feature["assignment"]["fallback"]["model"], "gemini-helium");
+    assert_eq!(critical_feature["assignment"]["fallback"]["options"], json!({"thought_level": "xhigh"}));
+
+    let helium_relief = route(&store, &claude_tight, "feature", Some("critical"), &AssignmentFilters::default());
+    assert_eq!(helium_relief["assignment"]["target"]["pool_id"], "antigravity-gemini");
+    assert_eq!(helium_relief["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(helium_relief["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+    assert_eq!(helium_relief["assignment"]["fallback"]["pool_id"], "claude");
+    assert_eq!(helium_relief["assignment"]["fallback"]["model"], "claude-sonnet-5-5");
+
+    let all_best_fit_cooling = overview(vec![
+        ("claude", cooldown(1500.0)),
+        ("antigravity-3p", cooldown(900.0)),
+        ("antigravity-gemini", cooldown(600.0)),
+        ("cursor-grok", surge()),
+    ]);
+    let held_feature = route(&store, &all_best_fit_cooling, "feature", Some("critical"), &AssignmentFilters::default());
+    assert_eq!(held_feature["assignment"]["decision"], "wait");
+    assert_eq!(held_feature["assignment"]["reason"], "quality_hold");
+    assert_eq!(held_feature["assignment"]["wait_seconds"], 600);
 }
 
 #[test]
@@ -921,7 +946,88 @@ fn antigravity_targets_carry_the_thought_level_option() {
 
     let gemini = overview(vec![("antigravity-gemini", surge())]);
     let result = route(&store, &gemini, "swarm", None, &AssignmentFilters::default());
-    assert_eq!(result["assignment"]["target"]["options"], json!({"thought_level": "high"}));
+    assert_eq!(result["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(result["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+
+    let review = route(&store, &gemini, "review", None, &AssignmentFilters::default());
+    assert_eq!(review["assignment"]["target"]["model"], "gemini-4-neon");
+    assert_eq!(review["assignment"]["target"]["options"], json!({"thought_level": "high"}));
+}
+
+#[test]
+fn gemini_helium_is_equal_best_fit_peer_to_sonnet_with_xhigh_thought_level() {
+    let (_directory, store) = open_store();
+    let gemini_surging = overview(vec![
+        ("claude", conserve()),
+        ("antigravity-3p", cooldown(900.0)),
+        ("antigravity-gemini", surge()),
+        ("cursor-grok", observe_only()),
+    ]);
+    for role in ["feature", "refactoring", "no-comments"] {
+        for importance in ["normal", "high", "critical"] {
+            let result = route(&store, &gemini_surging, role, Some(importance), &AssignmentFilters::default());
+            assert_eq!(result["recommended"]["pool_id"], "antigravity-gemini", "{role} {importance}");
+            assert_eq!(result["recommended"]["model_fit"], "best_fit", "{role} {importance}");
+            let target = &result["assignment"]["target"];
+            assert_eq!(target["pool_id"], "antigravity-gemini", "{role} {importance}");
+            assert_eq!(target["model"], "gemini-helium", "{role} {importance}");
+            assert_eq!(target["options"], json!({"thought_level": "xhigh"}), "{role} {importance}");
+            let fallback = &result["assignment"]["fallback"];
+            assert_eq!(fallback["pool_id"], "claude", "{role} {importance}");
+            assert_eq!(fallback["model"], "claude-sonnet-5-5", "{role} {importance}");
+            assert_eq!(fallback["options"], json!({"effort": "high"}), "{role} {importance}");
+        }
+    }
+
+    let neon_only = only_models(&["gemini-4-neon"]);
+    let neon_filters = AssignmentFilters { available_models: Some(&neon_only), ..AssignmentFilters::default() };
+    let rejected = route(&store, &all_surge(), "feature", Some("high"), &neon_filters);
+    assert_eq!(rejected["assignment"]["decision"], "unavailable");
+    assert_eq!(rejected["assignment"]["reason"], "primary_model_unavailable");
+
+    let helium_only = only_models(&["gemini-helium"]);
+    let helium_filters = AssignmentFilters { available_models: Some(&helium_only), ..AssignmentFilters::default() };
+    let accepted = route(&store, &all_surge(), "feature", Some("high"), &helium_filters);
+    assert_eq!(accepted["assignment"]["decision"], "dispatch");
+    assert_eq!(accepted["assignment"]["reason"], "best_fit");
+    assert_eq!(accepted["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(accepted["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+
+    let thermos_helium = AssignmentFilters {
+        author_family: Some("claude"),
+        available_models: Some(&helium_only),
+        ..AssignmentFilters::default()
+    };
+    let reviewed = route(&store, &all_surge(), "thermos", None, &thermos_helium);
+    assert_eq!(reviewed["assignment"]["decision"], "dispatch");
+    assert_eq!(reviewed["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(reviewed["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+
+    let routine_neon_sub = route(&store, &all_surge(), "feature", Some("normal"), &neon_filters);
+    assert_eq!(routine_neon_sub["assignment"]["decision"], "dispatch");
+    assert_eq!(routine_neon_sub["assignment"]["target"]["pool_id"], "antigravity-gemini");
+    assert_eq!(routine_neon_sub["assignment"]["target"]["model"], "gemini-4-neon");
+    assert_eq!(routine_neon_sub["assignment"]["target"]["options"], json!({"thought_level": "high"}));
+    assert_eq!(routine_neon_sub["assignment"]["reason"], "model_substituted");
+
+    let gemini_only = overview(vec![("antigravity-gemini", surge())]);
+    let review_default = route(&store, &gemini_only, "review", None, &AssignmentFilters::default());
+    assert_eq!(review_default["assignment"]["target"]["model"], "gemini-4-neon");
+    assert_eq!(review_default["assignment"]["target"]["options"], json!({"thought_level": "high"}));
+    let review_helium = route(&store, &gemini_only, "review", None, &helium_filters);
+    assert_eq!(review_helium["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(review_helium["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+    assert_eq!(review_helium["assignment"]["reason"], "best_fit");
+
+    for author in ["gemini", "gemini-helium"] {
+        let gemini_author = AssignmentFilters { author_family: Some(author), ..AssignmentFilters::default() };
+        for role in ["review", "interrogate"] {
+            let result = route(&store, &all_surge(), role, None, &gemini_author);
+            assert_eq!(result["assignment"]["decision"], "dispatch", "{role} {author}");
+            assert_ne!(result["assignment"]["target"]["pool_id"], "antigravity-gemini", "{role} {author}");
+            assert!(!candidate_pool_ids(&result).contains(&"antigravity-gemini".to_string()), "{role} {author}");
+        }
+    }
 }
 
 #[test]

@@ -267,23 +267,33 @@ fn route_rejects_invalid_role_and_importance() {
 }
 
 #[test]
-fn compact_route_keeps_critical_code_on_claude_under_tight_limits() {
+fn compact_route_keeps_critical_opus_on_claude_and_uses_helium_for_sonnet_roles() {
     let (_directory, context) = scenario_context(["conserve", "conserve", "surge", "observe"]);
     let compact = payload(&call(&context, "annona_route", json!({"task_kind": "code", "importance": "critical", "refresh": true})));
     assert_eq!(compact["role"], "feature");
     assert_eq!(compact["task_kind"], "code");
     assert_eq!(compact["pstack_model"], "sonnet");
-    assert_eq!(compact["recommended_models"], json!(["claude-sonnet-5-5"]));
+    assert_eq!(compact["recommended_models"], json!(["claude-sonnet-5-5", "gemini-helium"]));
     assert_eq!(compact["importance"], "critical");
     assert_eq!(compact["quality_priority"], true);
-    assert_eq!(compact["operating_mode"], "ECONOMY");
-    assert_eq!(compact["recommended"]["pool_id"], "claude");
+    assert_eq!(compact["operating_mode"], "BURN");
+    assert_eq!(compact["recommended"]["pool_id"], "antigravity-gemini");
     assert_eq!(compact["recommended"]["model_fit"], "best_fit");
+    assert_eq!(compact["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(compact["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+    assert_eq!(compact["offloaded_from"], "claude");
     assert!(compact.get("offload_suppressed").is_none());
     assert!(compact.get("quality_hold").is_none());
-    assert!(compact.get("offloaded_from").is_none());
-    let feature_alternatives = compact.get("alternatives").and_then(Value::as_array).cloned().unwrap_or_default();
-    assert!(feature_alternatives.iter().all(|alternative| alternative["pool_id"] != "antigravity-gemini"));
+
+    let opus_bug_fix = payload(&call(&context, "annona_route", json!({"role": "bug-fix", "importance": "critical", "refresh": true})));
+    assert_eq!(opus_bug_fix["role"], "bug-fix");
+    assert_eq!(opus_bug_fix["pstack_model"], "opus");
+    assert_eq!(opus_bug_fix["operating_mode"], "ECONOMY");
+    assert_eq!(opus_bug_fix["recommended"]["pool_id"], "claude");
+    assert_eq!(opus_bug_fix["recommended"]["model_fit"], "best_fit");
+    assert!(opus_bug_fix.get("offloaded_from").is_none());
+    let bug_fix_alternatives = opus_bug_fix.get("alternatives").and_then(Value::as_array).cloned().unwrap_or_default();
+    assert!(bug_fix_alternatives.iter().all(|alternative| alternative["pool_id"] != "antigravity-gemini"));
 
     let reviewer = payload(&call(&context, "annona_route", json!({"role": "thermos", "importance": "critical", "refresh": true})));
     assert_eq!(reviewer["recommended"]["pool_id"], "claude");
@@ -315,12 +325,18 @@ fn compact_route_reports_quality_hold_and_role_fields() {
     assert!(held["routing_guidance"].as_str().unwrap().contains("Quality hold"));
     let routine = payload(&call(&context, "annona_route", json!({"task_kind": "code"})));
     assert_eq!(routine["recommended"]["pool_id"], "antigravity-gemini");
-    assert_eq!(routine["recommended"]["model_fit"], "fallback");
+    assert_eq!(routine["recommended"]["model_fit"], "best_fit");
+    assert_eq!(routine["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(routine["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
     assert_eq!(routine["offloaded_from"], "claude");
     assert!(routine["offload_reason"].as_str().unwrap().contains("antigravity-gemini"));
     assert!(routine.get("offload_suppressed").is_none());
     assert!(routine.get("quality_hold").is_none());
     assert!(routine.get("routing_guidance").is_none());
+    let routine_opus = payload(&call(&context, "annona_route", json!({"role": "bug-fix", "importance": "normal"})));
+    assert_eq!(routine_opus["recommended"]["pool_id"], "antigravity-gemini");
+    assert_eq!(routine_opus["recommended"]["model_fit"], "fallback");
+    assert_eq!(routine_opus["offloaded_from"], "claude");
     let verbose = payload(&call(&context, "annona_route", json!({"role": "swarm", "verbose": true})));
     assert_eq!(verbose["pstack_skill"], "swarm");
     assert!(verbose["routing_guidance"].is_string());

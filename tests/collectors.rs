@@ -44,6 +44,14 @@ fn agy_payload_splits_gemini_and_third_party_pools() {
     assert_eq!(parsed[2]["label"], "Antigravity · Experimental Models");
     assert_eq!(parsed[0]["source"], "agy-usage-json");
     assert_eq!(parsed[0]["confidence"], "exact_cli");
+    let gemini_models: Vec<&str> = parsed[0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(gemini_models.contains(&"gemini-helium"));
+    assert!(gemini_models.contains(&"gemini-4-neon"));
 }
 
 #[test]

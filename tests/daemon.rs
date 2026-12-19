@@ -326,7 +326,10 @@ fn route_endpoint_accepts_role_and_importance() {
         .collect();
     assert_eq!(candidate_pools, ["claude", "antigravity-3p"]);
     let compact = request(server.address, "GET", "/api/route?role=feature&importance=high&compact=1", &authorized(), None).json();
-    assert_eq!(compact["recommended"]["pool_id"], "claude");
+    assert_eq!(compact["recommended"]["pool_id"], "antigravity-gemini");
+    assert_eq!(compact["recommended"]["model_fit"], "best_fit");
+    assert_eq!(compact["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(compact["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
     assert!(compact.get("offload_suppressed").is_none());
     let reviewer = request(server.address, "GET", "/api/route?role=thermos&importance=critical&compact=1", &authorized(), None).json();
     assert_eq!(reviewer["recommended"]["pool_id"], "claude");

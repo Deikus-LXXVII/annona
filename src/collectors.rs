@@ -33,8 +33,9 @@ pub const CLAUDE_MODELS: [&str; 4] = [
     "claude-fable-5-2",
     "claude-haiku-5-5",
 ];
-pub const GEMINI_MODELS: [&str; 4] = [
+pub const GEMINI_MODELS: [&str; 5] = [
     "gemini-4-neon",
+    "gemini-helium",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-pro-orchestrator-neon",
@@ -329,11 +330,11 @@ pub fn collect_antigravity(config: &Config, now: Option<f64>) -> Vec<Value> {
         )]
     };
     match run_json_command(&argv, 20) {
-        Err(error) => gemini_failure(&GEMINI_MODELS[..3], Some(error)),
+        Err(error) => gemini_failure(&GEMINI_MODELS[..4], Some(error)),
         Ok(data) => {
             let parsed = parse_agy_usage_payload(&data, now);
             if parsed.is_empty() {
-                gemini_failure(&GEMINI_MODELS[..1], Some("unexpected agy usage JSON shape".to_string()))
+                gemini_failure(&GEMINI_MODELS[..2], Some("unexpected agy usage JSON shape".to_string()))
             } else {
                 parsed
             }
