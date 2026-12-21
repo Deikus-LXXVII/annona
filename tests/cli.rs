@@ -254,7 +254,7 @@ fn route_prints_assignment_and_applies_independence_flags() {
             "--author-family",
             "claude",
             "--available-models",
-            "gemini-4-neon, claude-sonnet-5-5",
+            "gemini-4-neon, claude-sonnet-5-6",
             "--require-independent-review",
             "true",
         ],
@@ -273,7 +273,7 @@ fn route_prints_assignment_and_applies_independence_flags() {
 
     let opted_out = route_assignment(
         directory.path(),
-        &["--role", "review", "--author-family", "claude", "--require-independent-review", "false", "--available-models", "claude-sonnet-5-5"],
+        &["--role", "review", "--author-family", "claude", "--require-independent-review", "false", "--available-models", "claude-sonnet-5-6"],
     );
     assert_eq!(opted_out["target"]["pool_id"], "claude");
 

@@ -244,7 +244,7 @@ fn routed_pools() -> Vec<Value> {
         ..PacingInput::default()
     });
     vec![
-        pool("claude", "Claude Code", "claude", "claude-sonnet-5-5", &throttled),
+        pool("claude", "Claude Code", "claude", "claude-sonnet-5-6", &throttled),
         pool("antigravity-3p", "Antigravity · Claude/GPT", "antigravity", "claude-opus-5-5", &surge),
         pool("antigravity-gemini", "Antigravity · Gemini", "antigravity", "gemini-4-neon", &near_target),
         pool("cursor-grok", "Grok Build / Cursor", "cursor", "grok-4.7", &observe),
@@ -487,7 +487,7 @@ fn cooldown(wait_seconds: f64) -> Value {
 
 fn four_pools(claude: &Value, third_party: &Value, gemini: &Value, grok: &Value) -> Vec<Value> {
     let mut pools = vec![
-        pool("claude", "Claude Code", "claude", "claude-sonnet-5-5", claude),
+        pool("claude", "Claude Code", "claude", "claude-sonnet-5-6", claude),
         pool("antigravity-3p", "Antigravity · Claude/GPT", "antigravity", "claude-opus-5-5", third_party),
         pool("antigravity-gemini", "Antigravity · Gemini", "antigravity", "gemini-4-neon", gemini),
         pool("cursor-grok", "Grok Build / Cursor", "cursor", "grok-4.7", grok),
@@ -562,11 +562,11 @@ fn every_pstack_role_resolves_its_profile() {
 #[test]
 fn role_recommended_models_and_skills_follow_pstack_release() {
     let feature = role_profile("feature").unwrap();
-    assert_eq!(feature.recommended_models, ["claude-sonnet-5-5", "gemini-helium"]);
+    assert_eq!(feature.recommended_models, ["claude-sonnet-5-6", "gemini-helium"]);
     let swarm = role_profile("swarm").unwrap();
-    assert_eq!(swarm.recommended_models, ["claude-sonnet-5-5", "gemini-helium", "gemini-4-neon"]);
+    assert_eq!(swarm.recommended_models, ["claude-sonnet-5-6", "gemini-helium", "gemini-4-neon"]);
     assert_eq!(swarm.pstack_skill, "swarm");
-    assert_eq!(role_profile("strongest-judgment").unwrap().recommended_models, ["claude-fable-5-2", "claude-opus-5-5"]);
+    assert_eq!(role_profile("strongest-judgment").unwrap().recommended_models, ["claude-fable-5-2", "claude-opus-5-6"]);
     assert_eq!(role_profile("thermos").unwrap().pstack_skill, "thermos");
     assert_eq!(role_profile("no-comments").unwrap().pstack_skill, "no-comments");
     assert_eq!(role_profile("review").unwrap().pstack_skill, "change-review");

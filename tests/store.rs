@@ -19,7 +19,7 @@ fn snapshot(ts: f64, pool_id: &str, used_pct: f64, resets_at: f64) -> Value {
         "pools": [{
             "pool_id": pool_id,
             "provider": "claude",
-            "models": ["claude-opus-5-5"],
+            "models": ["claude-opus-5-6"],
             "source": "claude-quota:status",
             "resets_at": resets_at,
             "spend": {"cost_7d_usd": 12.5},

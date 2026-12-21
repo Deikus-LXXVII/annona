@@ -117,11 +117,11 @@ fn t3_summary_aggregates_by_provider_and_splits_antigravity_pools() {
     let day_6 = local_date("UTC", 6);
     let day_7 = local_date("UTC", 7);
     write_summary(directory.path(), None, json!([
-        {"day": today, "provider": "claude", "model": "claude-opus-5-5", "costUsd": 42.5, "cacheSavingsUsd": 15.0, "records": 100},
+        {"day": today, "provider": "claude", "model": "claude-opus-5-6", "costUsd": 42.5, "cacheSavingsUsd": 15.0, "records": 100},
         {"day": day_6, "provider": "antigravity", "model": "gemini-4-neon", "costUsd": 10.0, "cacheSavingsUsd": 2.0, "records": 50},
         {"day": today, "provider": "antigravity", "model": "antigravity-model-1535", "costUsd": 5.0, "cacheSavingsUsd": 1.0, "records": 10},
         {"day": today, "provider": "antigravity", "model": "claude-sonnet-5-5", "costUsd": 25.0, "cacheSavingsUsd": 3.0, "records": 40},
-        {"day": day_7, "provider": "claude", "model": "claude-opus-5-5", "costUsd": 999.0, "cacheSavingsUsd": 0.0, "records": 1},
+        {"day": day_7, "provider": "claude", "model": "claude-opus-5-6", "costUsd": 999.0, "cacheSavingsUsd": 0.0, "records": 1},
         {"day": today, "provider": "claude", "model": "bad", "costUsd": "sk-ant-api03-badvalue", "cacheSavingsUsd": "nan", "records": "oops"},
         {"day": today, "provider": "Grok", "model": "grok-4.7", "costUsd": 3.0, "cacheSavingsUsd": 0.0, "records": 3},
         {"day": today, "provider": "", "model": "ghost", "costUsd": 77.0},

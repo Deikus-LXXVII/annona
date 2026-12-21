@@ -49,7 +49,7 @@ fn pool_entry(pool_id: &str, provider: &str, model: &str, pacing: &Value) -> Val
 fn overview_with(claude_pacing: Value) -> Value {
     let surge = surge_pacing();
     let mut pools = vec![
-        pool_entry("claude", "claude", "claude-sonnet-5-5", &claude_pacing),
+        pool_entry("claude", "claude", "claude-sonnet-5-6", &claude_pacing),
         pool_entry("antigravity-3p", "antigravity", "claude-opus-5-5", &surge),
         pool_entry("antigravity-gemini", "antigravity", "gemini-4-neon", &surge),
         pool_entry("cursor-grok", "cursor", "grok-4.7", &surge),
@@ -310,7 +310,7 @@ fn mode_capped_pool_uses_its_max_subagents_as_limit() {
     let capped = conserve_pacing();
     let cap = capped["max_subagents"].as_i64().expect("conserve caps subagents");
     let mut pools = vec![
-        pool_entry("claude", "claude", "claude-sonnet-5-5", &capped),
+        pool_entry("claude", "claude", "claude-sonnet-5-6", &capped),
         pool_entry("antigravity-3p", "antigravity", "claude-opus-5-5", &capped),
         pool_entry("antigravity-gemini", "antigravity", "gemini-4-neon", &capped),
         pool_entry("cursor-grok", "cursor", "grok-4.7", &capped),
@@ -536,7 +536,7 @@ fn all_cooling_down() -> Value {
         ..PacingInput::default()
     });
     let mut pools = vec![
-        pool_entry("claude", "claude", "claude-sonnet-5-5", &cooling),
+        pool_entry("claude", "claude", "claude-sonnet-5-6", &cooling),
         pool_entry("antigravity-3p", "antigravity", "claude-opus-5-5", &cooling),
         pool_entry("antigravity-gemini", "antigravity", "gemini-4-neon", &cooling),
         pool_entry("cursor-grok", "cursor", "grok-4.7", &cooling),

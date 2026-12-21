@@ -64,7 +64,7 @@ fn pool(pool_id: &str, provider: &str, model: &str, pacing: &Value) -> Value {
 
 fn named_pool(pool_id: &str, pacing: &Value) -> Value {
     match pool_id {
-        "claude" => pool("claude", "claude", "claude-sonnet-5-5", pacing),
+        "claude" => pool("claude", "claude", "claude-sonnet-5-6", pacing),
         "antigravity-3p" => pool("antigravity-3p", "antigravity", "claude-opus-5-5", pacing),
         "antigravity-gemini" => pool("antigravity-gemini", "antigravity", "gemini-4-neon", pacing),
         "cursor-grok" => pool("cursor-grok", "cursor", "grok-4.7", pacing),
@@ -239,17 +239,17 @@ fn fable_request_never_dispatches_to_third_party_claude_pool() {
 #[test]
 fn available_models_limits_targets_and_marks_substitution() {
     let (_directory, store) = open_store();
-    let opus_only = models(&["claude-opus-5-5"]);
+    let opus_only = models(&["claude-opus-5-6"]);
     let filters = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
     let substituted = route(&store, &all_surge(), "strongest-judgment", None, &filters);
     let assignment = &substituted["assignment"];
     assert_eq!(assignment["decision"], "dispatch");
     assert_eq!(assignment["target"]["pool_id"], "claude");
-    assert_eq!(assignment["target"]["model"], "claude-opus-5-5");
+    assert_eq!(assignment["target"]["model"], "claude-opus-5-6");
     assert_eq!(assignment["reason"], "best_fit");
 
     let exact = route(&store, &all_surge(), "bug-fix", None, &filters);
-    assert_eq!(exact["assignment"]["target"]["model"], "claude-opus-5-5");
+    assert_eq!(exact["assignment"]["target"]["model"], "claude-opus-5-6");
     assert_eq!(exact["assignment"]["reason"], "best_fit");
 
     let neon_only = models(&["gemini-4-neon"]);
@@ -273,7 +273,7 @@ fn registry_defaults_apply_without_available_models() {
     assert_eq!(target["pool_id"], "claude");
     assert_eq!(target["driver_kind"], "claudeAgent");
     assert_eq!(target["provider_instance_id"], "claudeAgent");
-    assert_eq!(target["model"], "claude-sonnet-5-5");
+    assert_eq!(target["model"], "claude-sonnet-5-6");
     assert_eq!(target["options"], json!({"effort": "high"}));
     assert_eq!(result["assignment"]["skill"], "poteto-mode");
 
@@ -315,7 +315,7 @@ fn unavailable_when_every_pool_is_filtered_out() {
     let unknown = AssignmentFilters { available_models: Some(&foreign), ..AssignmentFilters::default() };
     assert_eq!(route(&store, &all_surge(), "swarm", None, &unknown)["assignment"]["decision"], "unavailable");
 
-    let only_claude = models(&["claude-sonnet-5-5"]);
+    let only_claude = models(&["claude-sonnet-5-6"]);
     let contradictory = AssignmentFilters {
         author_family: Some("claude"),
         available_models: Some(&only_claude),
@@ -513,7 +513,7 @@ fn quality_first_behavior_survives_assignment() {
     assert_eq!(helium_relief["assignment"]["target"]["model"], "gemini-helium");
     assert_eq!(helium_relief["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
     assert_eq!(helium_relief["assignment"]["fallback"]["pool_id"], "claude");
-    assert_eq!(helium_relief["assignment"]["fallback"]["model"], "claude-sonnet-5-5");
+    assert_eq!(helium_relief["assignment"]["fallback"]["model"], "claude-sonnet-5-6");
 
     let all_best_fit_cooling = overview(vec![
         ("claude", cooldown(1500.0)),
@@ -634,7 +634,7 @@ fn mcp_unavailable_when_available_models_exclude_everything() {
 fn mcp_rejects_malformed_assignment_arguments() {
     let (_directory, context, _store) = mcp_context(["surge", "surge", "surge", "surge"]);
     for arguments in [
-        json!({"available_models": "claude-opus-5-5"}),
+        json!({"available_models": "claude-opus-5-6"}),
         json!({"available_models": [7]}),
         json!({"author_family": 3}),
         json!({"require_independent_review": "yes"}),
@@ -732,8 +732,8 @@ fn dispatched_pool(result: &Value) -> &str {
 fn author_family_accepts_model_ids_driver_kinds_provider_ids_and_vendor_aliases() {
     let (_directory, store) = open_store();
     let spellings = [
-        ("claude-sonnet-5-5", "claude"),
-        ("claude-opus-5-5", "claude"),
+        ("claude-sonnet-5-6", "claude"),
+        ("claude-opus-5-6", "claude"),
         ("claudeAgent", "claude"),
         ("anthropic", "claude"),
         ("Anthropic", "claude"),
@@ -781,7 +781,7 @@ fn mcp_rejects_unknown_author_family_and_documents_the_accepted_values() {
     let response = call(&context, json!({"role": "review", "author_family": "claud"}));
     assert_eq!(response["result"]["isError"], true, "{response}");
     assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("author_family"));
-    let accepted = payload(&call(&context, json!({"role": "review", "author_family": "claude-sonnet-5-5"})));
+    let accepted = payload(&call(&context, json!({"role": "review", "author_family": "claude-sonnet-5-6"})));
     assert_ne!(accepted["assignment"]["target"]["pool_id"], "claude");
 
     let route_tool = tools()
@@ -861,7 +861,7 @@ fn blocked_pools_with_unknown_recovery_wait_the_minimum_instead_of_zero() {
 fn registered_models_beyond_the_role_recommendation_can_be_dispatched() {
     let (_directory, store) = open_store();
     let cases: [(&str, &str, &str, &str); 5] = [
-        ("feature", "claude-opus-5-5", "claude", "claude-opus-5-5"),
+        ("feature", "claude-opus-5-6", "claude", "claude-opus-5-6"),
         ("feature", "claude-haiku-5-5", "claude", "claude-haiku-5-5"),
         ("swarm", "gemini-4-carbon", "antigravity-gemini", "gemini-4-carbon"),
         ("swarm", "gemini-4-hydrogen", "antigravity-gemini", "gemini-4-hydrogen"),
@@ -882,7 +882,7 @@ fn registered_models_beyond_the_role_recommendation_can_be_dispatched() {
 #[test]
 fn quality_work_never_downgrades_the_primary_model_to_a_lower_tier() {
     let (_directory, store) = open_store();
-    let sonnet_only = vec!["claude-sonnet-5-5".to_string()];
+    let sonnet_only = vec!["claude-sonnet-5-6".to_string()];
     let filters = AssignmentFilters { available_models: Some(&sonnet_only), ..AssignmentFilters::default() };
     let critical = route(&store, &all_surge(), "strongest-judgment", None, &filters);
     assert_eq!(critical["assignment"]["decision"], "unavailable");
@@ -900,10 +900,10 @@ fn quality_work_never_downgrades_the_primary_model_to_a_lower_tier() {
     assert_eq!(routine["assignment"]["target"]["model"], "claude-haiku-5-5");
     assert_eq!(routine["assignment"]["reason"], "model_substituted");
 
-    let opus_only = vec!["claude-opus-5-5".to_string()];
+    let opus_only = vec!["claude-opus-5-6".to_string()];
     let filters = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
     let listed_alternate = route(&store, &all_surge(), "strongest-judgment", None, &filters);
-    assert_eq!(listed_alternate["assignment"]["target"]["model"], "claude-opus-5-5");
+    assert_eq!(listed_alternate["assignment"]["target"]["model"], "claude-opus-5-6");
     assert_eq!(listed_alternate["assignment"]["reason"], "best_fit");
 }
 
@@ -955,6 +955,37 @@ fn antigravity_targets_carry_the_thought_level_option() {
 }
 
 #[test]
+fn antigravity_serves_claude_roles_with_its_equivalent_release() {
+    let (_directory, store) = open_store();
+    let third_party_healthy = overview(vec![("claude", conserve()), ("antigravity-3p", surge())]);
+    let third_party_blocked = overview(vec![("claude", surge()), ("antigravity-3p", cooldown(900.0))]);
+    for (role, claude_model, third_party_model) in [
+        ("feature", "claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ("bug-fix", "claude-opus-5-6", "claude-opus-5-5"),
+        ("judgment", "claude-opus-5-6", "claude-opus-5-5"),
+    ] {
+        for importance in ["normal", "high", "critical"] {
+            let offloaded = route(&store, &third_party_healthy, role, Some(importance), &AssignmentFilters::default());
+            assert_eq!(offloaded["recommended"]["model_fit"], "best_fit", "{role} {importance}");
+            let assignment = &offloaded["assignment"];
+            assert_eq!(assignment["target"]["pool_id"], "antigravity-3p", "{role} {importance}");
+            assert_eq!(assignment["target"]["model"], third_party_model, "{role} {importance}");
+            assert_ne!(assignment["reason"], "model_substituted", "{role} {importance}");
+            assert_eq!(assignment["fallback"]["model"], claude_model, "{role} {importance}");
+
+            let direct = route(&store, &third_party_blocked, role, Some(importance), &AssignmentFilters::default());
+            assert_eq!(direct["assignment"]["target"]["pool_id"], "claude", "{role} {importance}");
+            assert_eq!(direct["assignment"]["target"]["model"], claude_model, "{role} {importance}");
+        }
+    }
+
+    let current_release_only = models(&["claude-opus-5-6"]);
+    let filters = AssignmentFilters { available_models: Some(&current_release_only), ..AssignmentFilters::default() };
+    let narrowed = route(&store, &third_party_healthy, "bug-fix", None, &filters);
+    assert_eq!(candidate_pool_ids(&narrowed), vec!["claude"]);
+}
+
+#[test]
 fn gemini_helium_is_equal_best_fit_peer_to_sonnet_with_xhigh_thought_level() {
     let (_directory, store) = open_store();
     let gemini_surging = overview(vec![
@@ -974,7 +1005,7 @@ fn gemini_helium_is_equal_best_fit_peer_to_sonnet_with_xhigh_thought_level() {
             assert_eq!(target["options"], json!({"thought_level": "xhigh"}), "{role} {importance}");
             let fallback = &result["assignment"]["fallback"];
             assert_eq!(fallback["pool_id"], "claude", "{role} {importance}");
-            assert_eq!(fallback["model"], "claude-sonnet-5-5", "{role} {importance}");
+            assert_eq!(fallback["model"], "claude-sonnet-5-6", "{role} {importance}");
             assert_eq!(fallback["options"], json!({"effort": "high"}), "{role} {importance}");
         }
     }
@@ -1143,7 +1174,7 @@ fn thermos_with_a_claude_author_dispatches_and_falls_back_only_on_allowed_models
     let result = route(&store, &all_surge(), "thermos", None, &claude_author());
     let assignment = &result["assignment"];
     assert_eq!(assignment["decision"], "dispatch");
-    let allowed = ["claude-opus-5-5", "grok-4.7", "gemini-4-neon", "claude-sonnet-5-5"];
+    let allowed = ["claude-opus-5-6", "grok-4.7", "gemini-4-neon", "claude-sonnet-5-6"];
     for slot in ["target", "fallback"] {
         let model = assignment[slot]["model"].as_str().unwrap_or_else(|| panic!("{slot} missing: {assignment}"));
         assert!(allowed.contains(&model), "{slot} {model}");
@@ -1241,13 +1272,13 @@ fn review_models_join_the_allowed_set_only_for_independent_review_roles() {
     let bug_fix = resolve_route_profile(&request_for("bug-fix", Some("critical")));
     let defaults = AssignmentFilters::default();
     let thermos_allowed = allowed_models(thermos, "high", &defaults);
-    for model in ["claude-opus-5-5", "grok-4.7", "gemini-4-neon", "claude-sonnet-5-5"] {
+    for model in ["claude-opus-5-6", "grok-4.7", "gemini-4-neon", "claude-sonnet-5-6"] {
         assert!(thermos_allowed.contains(&model), "{model}");
     }
     let opted_out = AssignmentFilters { require_independent_review: Some(false), ..AssignmentFilters::default() };
-    assert_eq!(allowed_models(thermos, "high", &opted_out), vec!["claude-opus-5-5"]);
+    assert_eq!(allowed_models(thermos, "high", &opted_out), vec!["claude-opus-5-6", "claude-opus-5-5"]);
     let independent = AssignmentFilters { require_independent_review: Some(true), ..AssignmentFilters::default() };
-    assert_eq!(allowed_models(bug_fix, "critical", &independent), vec!["claude-opus-5-5"]);
+    assert_eq!(allowed_models(bug_fix, "critical", &independent), vec!["claude-opus-5-6", "claude-opus-5-5"]);
     let normal_allowed = allowed_models(bug_fix, "normal", &defaults);
     for model in ["claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-carbon", "grok-4.7"] {
         assert!(normal_allowed.contains(&model), "{model}");

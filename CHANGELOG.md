@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The `claude` pool routes to Claude Opus 5.6 and Sonnet 5.6. Google Antigravity still offers only 5.5, so `antigravity-3p` serves the same roles with `claude-opus-5-5` and `claude-sonnet-5-5` as equal best-fit models, also for `high` and `critical` work. The pool registry lists these pairs in `model_equivalents`.
+- An `available_models` list that names only the 5.5 releases now limits a Claude route to `antigravity-3p`.
+
 ## 1.2.0
 
 - A client that connects while the handler cap is full now reliably reads the `503 too many connections` reply over TCP and the Unix socket, also on Linux. The daemon used to write the 503 on the accept thread and close the socket with the client's request still unread, which on Linux resets the connection and could discard the reply.

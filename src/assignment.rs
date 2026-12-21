@@ -104,8 +104,19 @@ pub struct PoolRegistration {
     pub provider_instance_id: &'static str,
     pub family: ModelFamily,
     pub models: &'static [&'static str],
+    pub model_equivalents: &'static [(&'static str, &'static str)],
     pub default_model: &'static str,
     pub effort: Option<EffortOption>,
+}
+
+impl PoolRegistration {
+    pub fn model_serving(&self, recommended: &str) -> Option<&'static str> {
+        self.models.iter().copied().find(|model| *model == recommended).or_else(|| {
+            self.model_equivalents
+                .iter()
+                .find_map(|(requested, served)| (*requested == recommended).then_some(*served))
+        })
+    }
 }
 
 pub const POOL_REGISTRY: [PoolRegistration; 4] = [
@@ -115,7 +126,8 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         provider_instance_id: "claudeAgent",
         family: ModelFamily::Claude,
         models: &CLAUDE_MODELS,
-        default_model: "claude-sonnet-5-5",
+        model_equivalents: &[],
+        default_model: "claude-sonnet-5-6",
         effort: Some(EffortOption { name: "effort", default_value: "high", model_overrides: &[] }),
     },
     PoolRegistration {
@@ -124,6 +136,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         provider_instance_id: "antigravity",
         family: ModelFamily::Gemini,
         models: &GEMINI_MODELS,
+        model_equivalents: &[],
         default_model: "gemini-4-neon",
         effort: Some(EffortOption {
             name: "thought_level",
@@ -137,6 +150,10 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         provider_instance_id: "antigravity",
         family: ModelFamily::Claude,
         models: &THIRD_PARTY_MODELS,
+        model_equivalents: &[
+            ("claude-opus-5-6", "claude-opus-5-5"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ],
         default_model: "claude-sonnet-5-5",
         effort: Some(EffortOption { name: "thought_level", default_value: "high", model_overrides: &[] }),
     },
@@ -146,6 +163,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         provider_instance_id: "cursor",
         family: ModelFamily::Grok,
         models: &["grok-4.7"],
+        model_equivalents: &[],
         default_model: "grok-4.7",
         effort: Some(EffortOption { name: "reasoning", default_value: "high", model_overrides: &[] }),
     },
@@ -346,7 +364,7 @@ impl Eligibility {
 
 fn models_carried_for_role(profile: &RoleProfile, registration: &PoolRegistration) -> Vec<&'static str> {
     let primary = profile.recommended_models.first().copied();
-    let carries_primary = primary.is_some_and(|model| registration.models.contains(&model));
+    let carries_primary = primary.and_then(|model| registration.model_serving(model)).is_some();
     let primary_family = primary.and_then(ModelFamily::of_model);
     profile
         .recommended_models
@@ -354,9 +372,9 @@ fn models_carried_for_role(profile: &RoleProfile, registration: &PoolRegistratio
         .enumerate()
         .filter(|(index, model)| {
             let same_family_substitute = *index > 0 && ModelFamily::of_model(model) == primary_family;
-            registration.models.contains(model) && (!same_family_substitute || carries_primary)
+            !same_family_substitute || carries_primary
         })
-        .map(|(_, model)| *model)
+        .filter_map(|(_, model)| registration.model_serving(model))
         .collect()
 }
 
@@ -396,6 +414,13 @@ pub fn allowed_models(profile: &RoleProfile, importance: &str, filters: &Assignm
         for model in role_profile("review").map_or(&[][..], |review| review.recommended_models) {
             if !models.contains(model) {
                 models.push(model);
+            }
+        }
+    }
+    for registration in &POOL_REGISTRY {
+        for (requested, served) in registration.model_equivalents {
+            if models.contains(requested) && !models.contains(served) {
+                models.push(served);
             }
         }
     }
@@ -730,7 +755,7 @@ mod tests {
         task_kind: "code",
         pstack_tier: "worker",
         pstack_model: "sonnet",
-        recommended_models: &["claude-sonnet-5-5"],
+        recommended_models: &["claude-sonnet-5-6"],
         best_fit_pools: &["claude", "antigravity-3p"],
         all_pools: &["claude", "antigravity-3p"],
         default_importance: "normal",
@@ -783,6 +808,10 @@ mod tests {
                 assert_eq!(ModelFamily::of_model(model), Some(registration.family), "{model}");
             }
             assert!(registration.models.contains(&registration.default_model));
+            for (requested, served) in registration.model_equivalents {
+                assert!(!registration.models.contains(requested), "{requested} is served directly by {}", registration.pool_id);
+                assert!(registration.models.contains(served), "{served} missing from {}", registration.pool_id);
+            }
             if let Some(effort) = &registration.effort {
                 for (model, value) in effort.model_overrides {
                     assert!(registration.models.contains(model), "override {model} missing from {}", registration.pool_id);

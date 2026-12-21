@@ -41,7 +41,7 @@ fn conserve() -> Value {
 
 fn named_pool(pool_id: &str, pool_pacing: &Value) -> Value {
     let (provider, model) = match pool_id {
-        "claude" => ("claude", "claude-sonnet-5-5"),
+        "claude" => ("claude", "claude-sonnet-5-6"),
         "antigravity-3p" => ("antigravity", "claude-opus-5-5"),
         "antigravity-gemini" => ("antigravity", "gemini-4-neon"),
         "cursor-grok" => ("cursor", "grok-4.7"),
@@ -260,7 +260,7 @@ fn tie_break_never_picks_a_pool_the_assignment_filters_exclude() {
         vec![
             group("review", "cursor", "grok-4.7", [30, 30, 0, 0, 0]),
             group("review", "antigravity", "gemini-4-neon", [30, 3, 27, 0, 0]),
-            group("review", "claudeagent", "claude-sonnet-5-5", [30, 4, 26, 0, 0]),
+            group("review", "claudeagent", "claude-sonnet-5-6", [30, 4, 26, 0, 0]),
         ],
     );
     let grok_author = AssignmentFilters { author_family: Some("grok"), ..AssignmentFilters::default() };
@@ -430,11 +430,11 @@ fn failed_refresh_keeps_a_still_usable_cache() {
 #[test]
 fn observed_rates_are_rounded_and_exclude_infrastructure_from_quality() {
     let stats = RoutingOutcomes::from_payload(&json!({"groups": [
-        group("feature", "claudeAgent", "claude-sonnet-5-5", [13, 5, 3, 1, 2]),
-        group("feature", "claudeAgent", "claude-sonnet-5-5", [7, 7, 0, 0, 0]),
+        group("feature", "claudeAgent", "claude-sonnet-5-6", [13, 5, 3, 1, 2]),
+        group("feature", "claudeAgent", "claude-sonnet-5-6", [7, 7, 0, 0, 0]),
     ]}))
     .unwrap();
-    let observed = stats.observed("Feature", "claudeagent", "claude-sonnet-5-5").unwrap();
+    let observed = stats.observed("Feature", "claudeagent", "claude-sonnet-5-6").unwrap();
     assert_eq!(observed.sample_count, 20);
     assert_eq!(observed.quality_samples, 16);
     assert_eq!(observed.acceptance_rate, Some(0.75));
@@ -552,7 +552,7 @@ fn tie_break_recomputes_offload_reason_and_policy_for_the_new_primary() {
         NOW,
         vec![
             group("review", "antigravity", "gemini-4-neon", [20, 8, 12, 0, 0]),
-            group("review", "claudeagent", "claude-sonnet-5-5", [20, 18, 2, 0, 0]),
+            group("review", "claudeagent", "claude-sonnet-5-6", [20, 18, 2, 0, 0]),
         ],
     );
     let after = route_for(&store, &economy_preferred, "review", None, &AssignmentFilters::default());
@@ -938,15 +938,15 @@ fn tie_break_never_promotes_a_pool_outside_allowed_models() {
         vec![
             group("review", "cursor", "grok-4.7", [30, 6, 24, 0, 0]),
             group("review", "antigravity", "gemini-4-neon", [30, 30, 0, 0, 0]),
-            group("review", "claudeagent", "claude-sonnet-5-5", [30, 24, 6, 0, 0]),
+            group("review", "claudeagent", "claude-sonnet-5-6", [30, 24, 6, 0, 0]),
             group("review", "antigravity", "claude-opus-5-5", [30, 30, 0, 0, 0]),
             group("thermos", "cursor", "grok-4.7", [30, 30, 0, 0, 0]),
             group("thermos", "antigravity", "gemini-4-neon", [30, 30, 0, 0, 0]),
-            group("thermos", "claudeagent", "claude-opus-5-5", [30, 3, 27, 0, 0]),
+            group("thermos", "claudeagent", "claude-opus-5-6", [30, 3, 27, 0, 0]),
             group("thermos", "antigravity", "claude-opus-5-5", [30, 3, 27, 0, 0]),
         ],
     );
-    let only_grok_and_sonnet = ["grok-4.7".to_string(), "claude-sonnet-5-5".to_string()];
+    let only_grok_and_sonnet = ["grok-4.7".to_string(), "claude-sonnet-5-6".to_string()];
     let restricted = AssignmentFilters { available_models: Some(&only_grok_and_sonnet), ..AssignmentFilters::default() };
     let result = route_for(&store, &all_surge(), "review", Some("normal"), &restricted);
     let pools: Vec<&str> = result["candidates"].as_array().unwrap().iter().map(|c| c["pool_id"].as_str().unwrap()).collect();

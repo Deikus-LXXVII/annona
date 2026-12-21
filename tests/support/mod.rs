@@ -60,7 +60,7 @@ pub fn fake_overview(store: &Store, probe_claude: bool) -> Value {
                 "pool_id": "claude",
                 "label": "Claude Code",
                 "provider": "claude",
-                "models": ["claude-opus-5-5"],
+                "models": ["claude-opus-5-6"],
                 "ok": true,
                 "source": if probe_claude { "claude-quota:probe" } else { "claude-quota:status" },
                 "confidence": "exact_cli",
@@ -134,7 +134,7 @@ pub fn scenario_pacing(state: &str) -> Value {
 
 pub fn scenario_collector(states: [&'static str; 4]) -> Arc<CollectorFn> {
     let pool_ids = [
-        ("claude", "Claude Code", "claude", "claude-opus-5-5"),
+        ("claude", "Claude Code", "claude", "claude-opus-5-6"),
         ("antigravity-3p", "Antigravity · Claude/GPT", "antigravity", "claude-opus-5-5"),
         ("antigravity-gemini", "Antigravity · Gemini", "antigravity", "gemini-4-neon"),
         ("cursor-grok", "Grok Build / Cursor", "cursor", "grok-4.7"),

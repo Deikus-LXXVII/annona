@@ -28,8 +28,8 @@ pub fn default_collector() -> Arc<CollectorFn> {
 const FIVE_HOUR_BURN_WINDOW_MINUTES: f64 = 45.0;
 
 pub const CLAUDE_MODELS: [&str; 4] = [
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-2",
     "claude-haiku-5-5",
 ];

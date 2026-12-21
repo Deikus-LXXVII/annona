@@ -273,7 +273,7 @@ fn compact_route_keeps_critical_opus_on_claude_and_uses_helium_for_sonnet_roles(
     assert_eq!(compact["role"], "feature");
     assert_eq!(compact["task_kind"], "code");
     assert_eq!(compact["pstack_model"], "sonnet");
-    assert_eq!(compact["recommended_models"], json!(["claude-sonnet-5-5", "gemini-helium"]));
+    assert_eq!(compact["recommended_models"], json!(["claude-sonnet-5-6", "gemini-helium"]));
     assert_eq!(compact["importance"], "critical");
     assert_eq!(compact["quality_priority"], true);
     assert_eq!(compact["operating_mode"], "BURN");
