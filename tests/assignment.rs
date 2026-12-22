@@ -1008,6 +1008,36 @@ fn antigravity_serves_claude_roles_with_its_equivalent_release() {
 }
 
 #[test]
+fn opus_runs_at_medium_effort_until_the_work_is_critical() {
+    let (_directory, store) = open_store();
+    let opus_only = models(&["claude-opus-5-6"]);
+    let filters = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
+    for role in ["bug-fix", "judgment"] {
+        for (importance, effort) in [("normal", "medium"), ("high", "medium"), ("critical", "high")] {
+            let result = route(&store, &all_surge(), role, Some(importance), &filters);
+            let target = &result["assignment"]["target"];
+            assert_eq!(target["model"], "claude-opus-5-6", "{role} {importance}");
+            assert_eq!(target["options"], json!({"effort": effort}), "{role} {importance}");
+        }
+    }
+}
+
+#[test]
+fn sonnet_and_fable_keep_high_effort_at_every_importance() {
+    let (_directory, store) = open_store();
+    for (role, model) in [("feature", "claude-sonnet-5-6"), ("strongest-judgment", "claude-fable-5-2")] {
+        let single_model = models(&[model]);
+        let filters = AssignmentFilters { available_models: Some(&single_model), ..AssignmentFilters::default() };
+        for importance in ["normal", "high", "critical"] {
+            let result = route(&store, &all_surge(), role, Some(importance), &filters);
+            let target = &result["assignment"]["target"];
+            assert_eq!(target["model"], model, "{role} {importance}");
+            assert_eq!(target["options"], json!({"effort": "high"}), "{role} {importance}");
+        }
+    }
+}
+
+#[test]
 fn gemini_helium_is_equal_best_fit_peer_to_sonnet_with_xhigh_thought_level() {
     let (_directory, store) = open_store();
     let gemini_surging = overview(vec![

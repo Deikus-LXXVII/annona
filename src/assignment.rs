@@ -86,12 +86,15 @@ pub struct EffortOption {
     pub name: &'static str,
     pub default_value: &'static str,
     pub model_overrides: &'static [(&'static str, &'static str)],
+    pub critical_overrides: &'static [(&'static str, &'static str)],
 }
 
 impl EffortOption {
-    pub fn value_for_model(&self, model: &str) -> &'static str {
-        self.model_overrides
+    pub fn value_for(&self, model: &str, importance: &str) -> &'static str {
+        let critical_overrides = if importance == "critical" { self.critical_overrides } else { &[] };
+        critical_overrides
             .iter()
+            .chain(self.model_overrides)
             .find_map(|(candidate, value)| (*candidate == model).then_some(*value))
             .unwrap_or(self.default_value)
     }
@@ -128,7 +131,12 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         models: &CLAUDE_MODELS,
         model_equivalents: &[],
         default_model: "claude-sonnet-5-6",
-        effort: Some(EffortOption { name: "effort", default_value: "high", model_overrides: &[] }),
+        effort: Some(EffortOption {
+            name: "effort",
+            default_value: "high",
+            model_overrides: &[("claude-opus-5-6", "medium")],
+            critical_overrides: &[("claude-opus-5-6", "high")],
+        }),
     },
     PoolRegistration {
         pool_id: "antigravity-gemini",
@@ -142,6 +150,7 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
             name: "thought_level",
             default_value: "high",
             model_overrides: &[("gemini-helium", "xhigh")],
+            critical_overrides: &[],
         }),
     },
     PoolRegistration {
@@ -155,7 +164,12 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
             ("claude-sonnet-5-6", "claude-sonnet-5-5"),
         ],
         default_model: "claude-sonnet-5-5",
-        effort: Some(EffortOption { name: "thought_level", default_value: "high", model_overrides: &[] }),
+        effort: Some(EffortOption {
+            name: "thought_level",
+            default_value: "high",
+            model_overrides: &[],
+            critical_overrides: &[],
+        }),
     },
     PoolRegistration {
         pool_id: "cursor-grok",
@@ -165,7 +179,12 @@ pub const POOL_REGISTRY: [PoolRegistration; 4] = [
         models: &["grok-4.7"],
         model_equivalents: &[],
         default_model: "grok-4.7",
-        effort: Some(EffortOption { name: "reasoning", default_value: "high", model_overrides: &[] }),
+        effort: Some(EffortOption {
+            name: "reasoning",
+            default_value: "high",
+            model_overrides: &[],
+            critical_overrides: &[],
+        }),
     },
 ];
 
@@ -184,13 +203,19 @@ pub struct AssignmentFilters<'a> {
 pub struct Target {
     pub registration: &'static PoolRegistration,
     pub model: &'static str,
+    pub effort_value: Option<&'static str>,
 }
 
 impl Target {
+    fn new(registration: &'static PoolRegistration, model: &'static str, importance: &str) -> Self {
+        let effort_value = registration.effort.as_ref().map(|effort| effort.value_for(model, importance));
+        Self { registration, model, effort_value }
+    }
+
     pub fn to_value(self) -> Value {
         let mut options = Map::new();
-        if let Some(effort) = &self.registration.effort {
-            options.insert(effort.name.to_string(), Value::from(effort.value_for_model(self.model)));
+        if let (Some(effort), Some(value)) = (&self.registration.effort, self.effort_value) {
+            options.insert(effort.name.to_string(), Value::from(value));
         }
         json!({
             "pool_id": self.registration.pool_id,
@@ -488,7 +513,7 @@ fn resolve_eligibility(profile: &RoleProfile, importance: &str, filters: &Assign
                     .into_iter()
                     .find(|model| available.as_ref().is_none_or(|set| set.contains(model)))?;
                 Some(EligiblePool {
-                    target: Target { registration: fit.registration, model },
+                    target: Target::new(fit.registration, model, importance),
                     substituted: !quality_priority && !fit.carried.contains(&model),
                 })
             })
@@ -813,7 +838,7 @@ mod tests {
                 assert!(registration.models.contains(served), "{served} missing from {}", registration.pool_id);
             }
             if let Some(effort) = &registration.effort {
-                for (model, value) in effort.model_overrides {
+                for (model, value) in effort.model_overrides.iter().chain(effort.critical_overrides) {
                     assert!(registration.models.contains(model), "override {model} missing from {}", registration.pool_id);
                     assert!(!value.is_empty(), "empty effort override for {model}");
                 }
