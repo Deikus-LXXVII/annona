@@ -1023,6 +1023,31 @@ fn opus_runs_at_medium_effort_until_the_work_is_critical() {
 }
 
 #[test]
+fn opus_effort_follows_the_default_importance_and_reaches_the_fallback() {
+    let (_directory, store) = open_store();
+    let opus_only = models(&["claude-opus-5-6"]);
+    let opus_filter = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
+    for (role, effort) in [("bug-fix", "medium"), ("strongest-judgment", "high")] {
+        let result = route(&store, &all_surge(), role, None, &opus_filter);
+        assert_eq!(result["assignment"]["target"]["options"], json!({"effort": effort}), "{role}");
+    }
+
+    let gemini_first = overview(vec![
+        ("claude", conserve()),
+        ("antigravity-3p", cooldown(900.0)),
+        ("antigravity-gemini", surge()),
+        ("cursor-grok", observe_only()),
+    ]);
+    let peers = models(&["claude-opus-5-6", "gemini-helium"]);
+    let peer_filter = AssignmentFilters { available_models: Some(&peers), ..AssignmentFilters::default() };
+    let result = route(&store, &gemini_first, "feature", Some("normal"), &peer_filter);
+    assert_eq!(result["assignment"]["target"]["model"], "gemini-helium");
+    let fallback = &result["assignment"]["fallback"];
+    assert_eq!(fallback["model"], "claude-opus-5-6");
+    assert_eq!(fallback["options"], json!({"effort": "medium"}));
+}
+
+#[test]
 fn sonnet_and_fable_keep_high_effort_at_every_importance() {
     let (_directory, store) = open_store();
     for (role, model) in [("feature", "claude-sonnet-5-6"), ("strongest-judgment", "claude-fable-5-2")] {
