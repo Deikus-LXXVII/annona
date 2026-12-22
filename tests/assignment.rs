@@ -239,7 +239,7 @@ fn fable_request_never_dispatches_to_third_party_claude_pool() {
 #[test]
 fn available_models_limits_targets_and_marks_substitution() {
     let (_directory, store) = open_store();
-    let opus_only = models(&["claude-opus-5-6"]);
+    let opus_only = models(&["claude-opus-5-6", "claude-opus-5-5"]);
     let filters = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
     let substituted = route(&store, &all_surge(), "strongest-judgment", None, &filters);
     let assignment = &substituted["assignment"];
@@ -315,7 +315,7 @@ fn unavailable_when_every_pool_is_filtered_out() {
     let unknown = AssignmentFilters { available_models: Some(&foreign), ..AssignmentFilters::default() };
     assert_eq!(route(&store, &all_surge(), "swarm", None, &unknown)["assignment"]["decision"], "unavailable");
 
-    let only_claude = models(&["claude-sonnet-5-6"]);
+    let only_claude = models(&["claude-sonnet-5-6", "claude-sonnet-5-5"]);
     let contradictory = AssignmentFilters {
         author_family: Some("claude"),
         available_models: Some(&only_claude),
@@ -882,7 +882,7 @@ fn registered_models_beyond_the_role_recommendation_can_be_dispatched() {
 #[test]
 fn quality_work_never_downgrades_the_primary_model_to_a_lower_tier() {
     let (_directory, store) = open_store();
-    let sonnet_only = vec!["claude-sonnet-5-6".to_string()];
+    let sonnet_only = models(&["claude-sonnet-5-6", "claude-sonnet-5-5"]);
     let filters = AssignmentFilters { available_models: Some(&sonnet_only), ..AssignmentFilters::default() };
     let critical = route(&store, &all_surge(), "strongest-judgment", None, &filters);
     assert_eq!(critical["assignment"]["decision"], "unavailable");
@@ -900,7 +900,7 @@ fn quality_work_never_downgrades_the_primary_model_to_a_lower_tier() {
     assert_eq!(routine["assignment"]["target"]["model"], "claude-haiku-5-5");
     assert_eq!(routine["assignment"]["reason"], "model_substituted");
 
-    let opus_only = vec!["claude-opus-5-6".to_string()];
+    let opus_only = models(&["claude-opus-5-6", "claude-opus-5-5"]);
     let filters = AssignmentFilters { available_models: Some(&opus_only), ..AssignmentFilters::default() };
     let listed_alternate = route(&store, &all_surge(), "strongest-judgment", None, &filters);
     assert_eq!(listed_alternate["assignment"]["target"]["model"], "claude-opus-5-6");
@@ -983,6 +983,12 @@ fn antigravity_serves_claude_roles_with_its_equivalent_release() {
     let filters = AssignmentFilters { available_models: Some(&current_release_only), ..AssignmentFilters::default() };
     let narrowed = route(&store, &third_party_healthy, "bug-fix", None, &filters);
     assert_eq!(candidate_pool_ids(&narrowed), vec!["claude"]);
+
+    let previous_release_only = models(&["claude-opus-5-5"]);
+    let filters = AssignmentFilters { available_models: Some(&previous_release_only), ..AssignmentFilters::default() };
+    let narrowed = route(&store, &all_surge(), "bug-fix", None, &filters);
+    assert_eq!(candidate_pool_ids(&narrowed), vec!["antigravity-3p"]);
+    assert_eq!(narrowed["assignment"]["target"]["model"], "claude-opus-5-5");
 }
 
 #[test]

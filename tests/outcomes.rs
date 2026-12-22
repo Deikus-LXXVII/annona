@@ -946,11 +946,12 @@ fn tie_break_never_promotes_a_pool_outside_allowed_models() {
             group("thermos", "antigravity", "claude-opus-5-5", [30, 3, 27, 0, 0]),
         ],
     );
-    let only_grok_and_sonnet = ["grok-4.7".to_string(), "claude-sonnet-5-6".to_string()];
+    let only_grok_and_sonnet = ["grok-4.7".to_string(), "claude-sonnet-5-6".to_string(), "claude-sonnet-5-5".to_string()];
     let restricted = AssignmentFilters { available_models: Some(&only_grok_and_sonnet), ..AssignmentFilters::default() };
     let result = route_for(&store, &all_surge(), "review", Some("normal"), &restricted);
     let pools: Vec<&str> = result["candidates"].as_array().unwrap().iter().map(|c| c["pool_id"].as_str().unwrap()).collect();
     assert!(!pools.contains(&"antigravity-gemini"), "{pools:?}");
+    assert!(pools.contains(&"antigravity-3p"), "{pools:?}");
     assert_ne!(target_pool(&result), "antigravity-3p");
     assert_eq!(target_pool(&result), "claude");
     assert_eq!(result["assignment"]["reason"], "outcome_tiebreak");
