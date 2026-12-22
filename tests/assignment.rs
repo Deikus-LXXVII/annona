@@ -503,10 +503,12 @@ fn quality_first_behavior_survives_assignment() {
     let normal = route(&store, &relief, "feature", None, &AssignmentFilters::default());
     assert_eq!(normal["assignment"]["decision"], "dispatch");
     let critical_feature = route(&store, &relief, "feature", Some("critical"), &AssignmentFilters::default());
-    assert_eq!(critical_feature["assignment"]["target"]["pool_id"], "antigravity-3p");
-    assert_eq!(critical_feature["assignment"]["fallback"]["pool_id"], "antigravity-gemini");
-    assert_eq!(critical_feature["assignment"]["fallback"]["model"], "gemini-helium");
-    assert_eq!(critical_feature["assignment"]["fallback"]["options"], json!({"thought_level": "xhigh"}));
+    assert_eq!(critical_feature["assignment"]["target"]["pool_id"], "antigravity-gemini");
+    assert_eq!(critical_feature["assignment"]["target"]["model"], "gemini-helium");
+    assert_eq!(critical_feature["assignment"]["target"]["options"], json!({"thought_level": "xhigh"}));
+    assert_eq!(critical_feature["assignment"]["fallback"]["pool_id"], "claude");
+    assert_eq!(critical_feature["assignment"]["fallback"]["model"], "claude-sonnet-5-6");
+    assert_eq!(critical_feature["candidates"][2]["pool_id"], "antigravity-3p");
 
     let helium_relief = route(&store, &claude_tight, "feature", Some("critical"), &AssignmentFilters::default());
     assert_eq!(helium_relief["assignment"]["target"]["pool_id"], "antigravity-gemini");
@@ -958,21 +960,35 @@ fn antigravity_targets_carry_the_thought_level_option() {
 fn antigravity_serves_claude_roles_with_its_equivalent_release() {
     let (_directory, store) = open_store();
     let third_party_healthy = overview(vec![("claude", conserve()), ("antigravity-3p", surge())]);
+    let claude_blocked = overview(vec![("claude", cooldown(900.0)), ("antigravity-3p", surge())]);
     let third_party_blocked = overview(vec![("claude", surge()), ("antigravity-3p", cooldown(900.0))]);
     for (role, claude_model, third_party_model) in [
         ("feature", "claude-sonnet-5-6", "claude-sonnet-5-5"),
         ("bug-fix", "claude-opus-5-6", "claude-opus-5-5"),
         ("judgment", "claude-opus-5-6", "claude-opus-5-5"),
     ] {
-        for importance in ["normal", "high", "critical"] {
-            let offloaded = route(&store, &third_party_healthy, role, Some(importance), &AssignmentFilters::default());
-            assert_eq!(offloaded["recommended"]["model_fit"], "best_fit", "{role} {importance}");
-            let assignment = &offloaded["assignment"];
-            assert_eq!(assignment["target"]["pool_id"], "antigravity-3p", "{role} {importance}");
-            assert_eq!(assignment["target"]["model"], third_party_model, "{role} {importance}");
-            assert_ne!(assignment["reason"], "model_substituted", "{role} {importance}");
-            assert_eq!(assignment["fallback"]["model"], claude_model, "{role} {importance}");
+        let routine = route(&store, &third_party_healthy, role, Some("normal"), &AssignmentFilters::default());
+        assert_eq!(routine["recommended"]["model_fit"], "best_fit", "{role}");
+        assert_eq!(routine["assignment"]["target"]["pool_id"], "antigravity-3p", "{role}");
+        assert_eq!(routine["assignment"]["target"]["model"], third_party_model, "{role}");
+        assert_eq!(routine["assignment"]["reason"], "offloaded", "{role}");
+        assert_eq!(routine["assignment"]["fallback"]["model"], claude_model, "{role}");
 
+        for importance in ["high", "critical"] {
+            let kept = route(&store, &third_party_healthy, role, Some(importance), &AssignmentFilters::default());
+            assert_eq!(kept["assignment"]["target"]["model"], claude_model, "{role} {importance}");
+            assert_eq!(kept["assignment"]["reason"], "best_fit", "{role} {importance}");
+            assert_eq!(kept["assignment"]["fallback"]["pool_id"], "antigravity-3p", "{role} {importance}");
+            assert_eq!(kept["assignment"]["fallback"]["model"], third_party_model, "{role} {importance}");
+            assert_eq!(kept["subagent_policy"]["offload_targets"], json!([]), "{role} {importance}");
+
+            let relieved = route(&store, &claude_blocked, role, Some(importance), &AssignmentFilters::default());
+            assert_eq!(relieved["assignment"]["decision"], "dispatch", "{role} {importance}");
+            assert_eq!(relieved["assignment"]["target"]["model"], third_party_model, "{role} {importance}");
+            assert_eq!(relieved["recommended"]["model_fit"], "best_fit", "{role} {importance}");
+        }
+
+        for importance in ["normal", "high", "critical"] {
             let direct = route(&store, &third_party_blocked, role, Some(importance), &AssignmentFilters::default());
             assert_eq!(direct["assignment"]["target"]["pool_id"], "claude", "{role} {importance}");
             assert_eq!(direct["assignment"]["target"]["model"], claude_model, "{role} {importance}");

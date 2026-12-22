@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- The `claude` pool routes to Claude Opus 5.6 and Sonnet 5.6. Google Antigravity still offers only 5.5, so `antigravity-3p` serves the same roles with `claude-opus-5-5` and `claude-sonnet-5-5` as equal best-fit models, also for `high` and `critical` work. The pool registry lists these pairs in `model_equivalents`.
+- The `claude` pool routes to Claude Opus 5.6 and Sonnet 5.6. Google Antigravity still offers only 5.5, so `antigravity-3p` serves the same roles with `claude-opus-5-5` and `claude-sonnet-5-5` as best-fit models. The pool registry lists these pairs in `model_equivalents`.
+- `high` and `critical` work prefers the current release: a best-fit pool that serves an equivalent older release ranks after every other dispatchable best-fit pool, also when `claude` is in `CONSERVE`. `antigravity-3p` then acts as the fallback, and takes the work when the other best-fit pools cannot dispatch. `normal` work still follows quota headroom.
 - An `available_models` list that names only the 5.5 releases now limits a Claude route to `antigravity-3p`.
 
 ## 1.2.0

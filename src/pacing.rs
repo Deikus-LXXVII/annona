@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::assignment::pool_registration;
 use crate::util::{
     display_int_option, display_or, display_value, finite, finite_float, now_ts, optional_int,
     optional_number, round_to, truthy_optional,
@@ -831,6 +832,7 @@ struct Candidate {
     pool_id: String,
     can_dispatch: bool,
     best_fit: bool,
+    serves_previous_release: bool,
     pool_order: usize,
     score: f64,
     recovery_wait: RecoveryWait,
@@ -839,15 +841,25 @@ struct Candidate {
     entry: Value,
 }
 
+fn serves_previous_release(profile: &RoleProfile, pool_id: &str) -> bool {
+    pool_registration(pool_id).is_some_and(|registration| {
+        profile
+            .recommended_models
+            .iter()
+            .find_map(|recommended| registration.model_serving(recommended).map(|served| served != *recommended))
+            .unwrap_or(false)
+    })
+}
+
 fn build_candidate(
     pool: &Value,
     pool_id: &str,
     rank_index: usize,
-    preference_len: usize,
+    profile: &RoleProfile,
     urgency: &str,
-    best_fit: bool,
     include_blocked: bool,
 ) -> Option<Candidate> {
+    let best_fit = profile.best_fit_pools.contains(&pool_id);
     let pacing = pool.get("pacing").unwrap_or(&Value::Null);
     let mode = pacing
         .get("mode")
@@ -871,7 +883,7 @@ fn build_candidate(
     }
     let mut score = mode_priority(mode) as f64 * 100.0 + gap.unwrap_or(0.0) - rank_index as f64 * 8.0;
     if urgency == "high" {
-        score += (preference_len - rank_index) as f64 * 20.0;
+        score += (profile.all_pools.len() - rank_index) as f64 * 20.0;
     }
     let policy = if truthy_optional(pacing.get("subagent_policy")) {
         pacing["subagent_policy"].clone()
@@ -906,6 +918,7 @@ fn build_candidate(
         pool_id: pool_id.to_string(),
         can_dispatch,
         best_fit,
+        serves_previous_release: serves_previous_release(profile, pool_id),
         pool_order: rank_index,
         score,
         recovery_wait,
@@ -1022,10 +1035,11 @@ fn apply_quality_order(candidates: &mut Vec<Candidate>) -> QualityOutcome {
     let any_best_dispatchable = candidates.iter().any(|candidate| candidate.best_fit && candidate.can_dispatch);
     if any_best_dispatchable {
         candidates.sort_by(|left, right| {
-            let tier = |candidate: &Candidate| match (candidate.best_fit, candidate.can_dispatch) {
-                (true, true) => 0,
-                (_, true) => 1,
-                _ => 2,
+            let tier = |candidate: &Candidate| match (candidate.can_dispatch, candidate.best_fit) {
+                (true, true) if !candidate.serves_previous_release => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+                (false, _) => 3,
             };
             tier(left)
                 .cmp(&tier(right))
@@ -1229,14 +1243,12 @@ fn build_route(
         let Some(pool) = by_id.get(pool_id) else {
             continue;
         };
-        let best_fit = profile.best_fit_pools.contains(pool_id);
         if let Some(candidate) = build_candidate(
             pool,
             pool_id,
             rank_index,
-            profile.all_pools.len(),
+            profile,
             urgency,
-            best_fit,
             include_blocked,
         ) {
             candidates.push(candidate);
@@ -1292,7 +1304,8 @@ fn build_route(
             if let Some(object) = candidate.entry.as_object_mut() {
                 if let Some(policy) = object.get("subagent_policy").cloned() {
                     let allowed = |pool_id: &str| {
-                        (!quality_priority || profile.best_fit_pools.contains(&pool_id))
+                        (!quality_priority
+                            || (profile.best_fit_pools.contains(&pool_id) && !serves_previous_release(profile, pool_id)))
                             && eligible_pools.is_none_or(|eligible| eligible.contains(pool_id))
                     };
                     object.insert(

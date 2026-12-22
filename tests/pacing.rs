@@ -693,18 +693,25 @@ fn critical_work_ignores_gemini_burn_and_standard_surplus() {
 }
 
 #[test]
-fn same_family_relief_moves_critical_code_to_third_party_pool() {
+fn third_party_relief_never_displaces_the_current_claude_release_on_critical_code() {
     for relief in [burn(), surge(), standard()] {
         let pools = four_pools(&conserve(), &relief, &surge(), &observe_only());
         let route = recommend_route(&pools, &request("code", Some("bug-fix"), Some("critical")));
-        assert_eq!(route["recommended"]["pool_id"], "antigravity-3p");
+        assert_eq!(route["recommended"]["pool_id"], "claude");
         assert_eq!(route["recommended"]["model_fit"], "best_fit");
-        assert_eq!(route["offload_suppressed"], false);
-        assert!(route["offload_suppressed_reason"].is_null());
         assert_eq!(route["quality_hold"], false);
         assert_eq!(route["quality_priority"], true);
+        assert!(route["offloaded_from"].is_null());
+        assert_eq!(candidate_ids(&route)[1], "antigravity-3p");
+
+        let claude_cooling = four_pools(&cooldown(900.0), &relief, &surge(), &observe_only());
+        let route = recommend_route(&claude_cooling, &request("code", Some("bug-fix"), Some("critical")));
+        assert_eq!(route["recommended"]["pool_id"], "antigravity-3p");
+        assert_eq!(route["recommended"]["model_fit"], "best_fit");
+        assert_eq!(route["quality_hold"], false);
+        assert_eq!(route["offload_suppressed"], false);
+        assert!(route["offload_suppressed_reason"].is_null());
         assert_eq!(route["offloaded_from"], "claude");
-        assert_ne!(route["recommended"]["pool_id"], "antigravity-gemini");
     }
     let feature_pools = four_pools(&conserve(), &conserve(), &surge(), &observe_only());
     let feature_route = recommend_route(&feature_pools, &request("code", None, Some("critical")));
@@ -863,7 +870,7 @@ fn dispatchable_best_fit_wins_over_higher_scoring_fallback() {
     assert_eq!(feature_route["recommended"]["pool_id"], "claude");
     assert_eq!(feature_route["offload_suppressed"], false);
     let feature_ids = candidate_ids(&feature_route);
-    assert_eq!(&feature_ids[..3], ["claude", "antigravity-3p", "antigravity-gemini"]);
+    assert_eq!(&feature_ids[..3], ["claude", "antigravity-gemini", "antigravity-3p"]);
 }
 
 #[test]
