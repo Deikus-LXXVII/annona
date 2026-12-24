@@ -522,55 +522,16 @@ impl Store {
         })
     }
 
-    pub fn observed_burn_rate_pct_per_hour(&self, pool_id: &str, lookback_hours: f64) -> Result<Option<f64>> {
-        let cutoff = now_ts() - lookback_hours * 3600.0;
+    fn burn_rate_pct_per_hour(
+        &self,
+        pool_id: &str,
+        query: &str,
+        cutoff: f64,
+        min_span_hours: f64,
+    ) -> Result<Option<f64>> {
         let rows: Vec<(f64, f64, Option<f64>)> = {
             let connection = self.lock();
-            let mut statement = connection.prepare(
-                "select ts, used_pct, resets_at from pool_snapshots
-                 where pool_id=? and ts >= ? and used_pct is not null
-                 order by ts asc",
-            )?;
-            let mapped = statement.query_map(params![pool_id, cutoff], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-            mapped.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        let Some(&(latest_ts, latest_used, latest_reset)) = rows.last() else {
-            return Ok(None);
-        };
-        let same_cycle: Vec<(f64, f64)> = rows
-            .iter()
-            .filter(|(_, _, reset)| match (latest_reset, reset) {
-                (Some(latest), Some(current)) => (current - latest).abs() < 600.0,
-                _ => true,
-            })
-            .map(|(ts, used, _)| (*ts, *used))
-            .collect();
-        if rows.len() < 2 || same_cycle.len() < 2 {
-            return Ok(None);
-        }
-        let (first_ts, first_used) = same_cycle[0];
-        let elapsed_hours = (latest_ts - first_ts) / 3600.0;
-        if elapsed_hours < 0.25 {
-            return Ok(None);
-        }
-        let delta = latest_used - first_used;
-        if delta < 0.0 {
-            return Ok(None);
-        }
-        Ok(Some(round_to(delta / elapsed_hours, 4)))
-    }
-
-    pub fn five_hour_burn_pct_per_hour(&self, pool_id: &str, window_minutes: f64) -> Result<Option<f64>> {
-        let cutoff = now_ts() - window_minutes * 60.0;
-        let rows: Vec<(f64, f64, Option<f64>)> = {
-            let connection = self.lock();
-            let mut statement = connection.prepare(
-                "select ts, five_hour_used_pct, five_hour_resets_at from pool_snapshots
-                 where pool_id=? and ts >= ? and five_hour_used_pct is not null
-                 order by ts asc",
-            )?;
+            let mut statement = connection.prepare(query)?;
             let mapped = statement.query_map(params![pool_id, cutoff], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
@@ -592,7 +553,7 @@ impl Store {
         }
         let (first_ts, first_used) = same_cycle[0];
         let elapsed_hours = (latest_ts - first_ts) / 3600.0;
-        if elapsed_hours < FIVE_HOUR_MIN_SPAN_SECONDS / 3600.0 {
+        if elapsed_hours < min_span_hours {
             return Ok(None);
         }
         let delta = latest_used - first_used;
@@ -600,6 +561,28 @@ impl Store {
             return Ok(None);
         }
         Ok(Some(round_to(delta / elapsed_hours, 4)))
+    }
+
+    pub fn observed_burn_rate_pct_per_hour(&self, pool_id: &str, lookback_hours: f64) -> Result<Option<f64>> {
+        self.burn_rate_pct_per_hour(
+            pool_id,
+            "select ts, used_pct, resets_at from pool_snapshots
+                 where pool_id=? and ts >= ? and used_pct is not null
+                 order by ts asc",
+            now_ts() - lookback_hours * 3600.0,
+            0.25,
+        )
+    }
+
+    pub fn five_hour_burn_pct_per_hour(&self, pool_id: &str, window_minutes: f64) -> Result<Option<f64>> {
+        self.burn_rate_pct_per_hour(
+            pool_id,
+            "select ts, five_hour_used_pct, five_hour_resets_at from pool_snapshots
+                 where pool_id=? and ts >= ? and five_hour_used_pct is not null
+                 order by ts asc",
+            now_ts() - window_minutes * 60.0,
+            FIVE_HOUR_MIN_SPAN_SECONDS / 3600.0,
+        )
     }
 
     pub fn history(&self, pool_id: &str, hours: i64, limit: i64) -> Result<Vec<Value>> {
