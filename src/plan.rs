@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::assignment::{declared_author_family, evaluate_route, AssignmentFilters, POOL_REGISTRY};
+use crate::assignment::{declared_author_family, evaluate_route, AssignmentFilters};
 use crate::error::{Error, Result};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES, TASK_KINDS};
+use crate::pools::POOL_REGISTRY;
 use crate::reservation::{
     expire_due, heavy_build_counts_by_host, insert_planned, pool_concurrency_limit, slot_counts_by_pool,
     normalize_host, NewReservation, ReservationEvent, ResourceClass, HEAVY_BUILDS_PER_HOST,

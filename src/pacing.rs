@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::assignment::pool_registration;
+use crate::pools::pool_registration;
 use crate::util::{
     display_int_option, display_or, display_value, finite, finite_float, now_ts, optional_int,
     optional_number, round_to, truthy_optional,

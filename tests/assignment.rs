@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use annona::assignment::{
-    allowed_models, evaluate_route, new_route_id, route_with_assignment_at, AssignmentFilters, Decision, POOL_REGISTRY,
+    allowed_models, evaluate_route, new_route_id, route_with_assignment_at, AssignmentFilters, Decision,
 };
 use annona::mcp::{handle_request, tools, McpContext};
 use annona::pacing::{
     apply_cross_provider_offload, evaluate_pool_pacing, resolve_route_importance, resolve_route_profile, PacingInput,
     RouteRequest, ROLE_PROFILES,
 };
+use annona::pools::POOL_REGISTRY;
 use annona::store::Store;
 use serde_json::{json, Value};
 use support::{request, scenario_collector, start_server, test_config};

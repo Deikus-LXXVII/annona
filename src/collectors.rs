@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::httpclient;
 use crate::pacing::{apply_cross_provider_offload, compute_swarm_split, evaluate_pool_pacing, PacingInput};
+use crate::pools::{CLAUDE_MODELS, GEMINI_MODELS, THIRD_PARTY_MODELS};
 use crate::process::{read_keychain_secret, run_command, CommandResult};
 use crate::store::Store;
 use crate::util::{
@@ -26,22 +27,7 @@ pub fn default_collector() -> Arc<CollectorFn> {
 }
 
 const FIVE_HOUR_BURN_WINDOW_MINUTES: f64 = 45.0;
-
-pub const CLAUDE_MODELS: [&str; 4] = [
-    "claude-opus-5-6",
-    "claude-sonnet-5-6",
-    "claude-fable-5-2",
-    "claude-haiku-5-5",
-];
-pub const GEMINI_MODELS: [&str; 5] = [
-    "gemini-4-neon",
-    "gemini-helium",
-    "gemini-4-carbon",
-    "gemini-4-hydrogen",
-    "gemini-pro-orchestrator-neon",
-];
 const CLAUDE_QUOTA_TIMEOUT_SEC: u64 = 35;
-pub const THIRD_PARTY_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-5-5"];
 
 fn slugify_group_name(name: &str) -> String {
     let lowered = name.to_lowercase();

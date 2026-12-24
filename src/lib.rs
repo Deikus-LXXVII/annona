@@ -7,6 +7,7 @@ pub mod ipc;
 pub mod outcomes;
 pub mod pacing;
 pub mod plan;
+pub mod pools;
 pub mod process;
 pub mod reservation;
 pub mod store;
