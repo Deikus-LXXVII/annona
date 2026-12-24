@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use crate::collectors::{claude_observation_is_outdated, default_collector, read_keychain_secret, CollectorFn};
+use crate::collectors::{claude_observation_is_outdated, default_collector, CollectorFn};
 use crate::config::Config;
 use crate::error::Error;
 use crate::mcp::{compact_overview, compact_route};
@@ -21,6 +21,7 @@ use crate::metrics::render_prometheus_metrics;
 use crate::assignment::{route_with_assignment, AssignmentFilters};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES};
 use crate::plan::{plan_batch, run_reserve, PlanRequest, MAX_PLAN_BODY_BYTES};
+use crate::process::read_keychain_secret;
 use crate::reservation::{CONFLICT_KIND, NOT_FOUND_KIND};
 use crate::store::Store;
 use crate::util::{

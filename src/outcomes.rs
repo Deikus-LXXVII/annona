@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::collectors::read_keychain_secret;
 use crate::config::Config;
 use crate::httpclient::{self, HttpTimeouts};
+use crate::process::read_keychain_secret;
 use crate::store::Store;
 use crate::util::{now_ts, round_to};
 

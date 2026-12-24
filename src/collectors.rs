@@ -11,11 +11,11 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::httpclient;
 use crate::pacing::{apply_cross_provider_offload, compute_swarm_split, evaluate_pool_pacing, PacingInput};
-use crate::process::{run_command, CommandResult};
+use crate::process::{read_keychain_secret, run_command, CommandResult};
 use crate::store::Store;
 use crate::util::{
     display_or, finite_float, now_ts, optional_number, parse_iso_timestamp, round_to, safe_int,
-    scrub_text, truthy_optional, which,
+    scrub_text, truthy_optional,
 };
 use crate::VERSION;
 
@@ -645,23 +645,6 @@ fn read_fornax_token() -> String {
         }
     }
     read_keychain_secret("fornax-token")
-}
-
-pub fn read_keychain_secret(service: &str) -> String {
-    if !cfg!(target_os = "macos") || which("security").is_none() {
-        return String::new();
-    }
-    let argv = vec![
-        "security".to_string(),
-        "find-generic-password".to_string(),
-        "-s".to_string(),
-        service.to_string(),
-        "-w".to_string(),
-    ];
-    match run_command(&argv, Duration::from_secs(3)) {
-        CommandResult::Finished { code: 0, stdout, .. } => stdout.trim().to_string(),
-        _ => String::new(),
-    }
 }
 
 pub fn collect_fornax_companion(config: &Config) -> Option<Value> {

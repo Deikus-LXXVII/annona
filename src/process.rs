@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::util::STRIPPED_SUBPROCESS_ENV_KEYS;
+use crate::util::{which, STRIPPED_SUBPROCESS_ENV_KEYS};
 
 #[derive(Debug)]
 pub enum CommandResult {
@@ -76,5 +76,22 @@ pub fn run_command(argv: &[String], timeout: Duration) -> CommandResult {
         code,
         stdout: collect_output(stdout_reader),
         stderr: collect_output(stderr_reader),
+    }
+}
+
+pub fn read_keychain_secret(service: &str) -> String {
+    if !cfg!(target_os = "macos") || which("security").is_none() {
+        return String::new();
+    }
+    let argv = vec![
+        "security".to_string(),
+        "find-generic-password".to_string(),
+        "-s".to_string(),
+        service.to_string(),
+        "-w".to_string(),
+    ];
+    match run_command(&argv, Duration::from_secs(3)) {
+        CommandResult::Finished { code: 0, stdout, .. } => stdout.trim().to_string(),
+        _ => String::new(),
     }
 }
