@@ -173,3 +173,23 @@ fn url_helpers_resolve_and_compare_origins() {
     assert_eq!(origin_of("http://[::1]:9/").unwrap().host, "::1");
     assert!(origin_of("not a url").is_none());
 }
+
+#[test]
+fn failed_claude_probe_falls_back_to_the_last_observation() {
+    let directory = tempfile::tempdir().unwrap();
+    let quota_script = directory.path().join("claude-quota");
+    write_script(
+        &quota_script,
+        r#"if [ "$1" = probe ]; then echo '{"seven_day":{}}'; exit 1; fi
+printf '{"seven_day":{"used_percentage":54,"resets_at":"2099-01-01T00:00:00Z","observed_at":1000},"local_usage_5h":{"claude-opus-5-6":{"turns":3}}}'"#,
+    );
+    let mut config = test_config(directory.path());
+    config.claude_quota_bin = quota_script.to_string_lossy().into_owned();
+    let pool = collect_claude(&config, true);
+    assert_eq!(pool["ok"], true, "{pool}");
+    assert_eq!(pool["used_pct"], 54.0);
+    assert_eq!(pool["observed_at"], 1000.0);
+    assert_eq!(pool["claude_used_recently"], true);
+    assert_eq!(pool["error"], "live probe failed; showing the last observation");
+    assert!(collect_claude(&config, false)["error"].is_null());
+}

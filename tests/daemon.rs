@@ -698,3 +698,51 @@ fn health_status_within(address: std::net::SocketAddr, read_timeout: Duration) -
     let _ = stream.read_to_end(&mut raw);
     status_of(&raw)
 }
+
+fn poller_seeing(observed_age_sec: f64, used_recently: bool, refresh_sec: u64) -> (tempfile::TempDir, Arc<annona::daemon::PollLoop>, Arc<AtomicUsize>) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = test_config(directory.path());
+    config.claude_refresh_sec = refresh_sec;
+    let store = Arc::new(Store::open(&config.db_path()).unwrap());
+    let probes = Arc::new(AtomicUsize::new(0));
+    let counted_probes = Arc::clone(&probes);
+    let collector = Arc::new(move |_: &annona::config::Config, store: &Store, probe: bool| -> annona::error::Result<Value> {
+        counted_probes.fetch_add(usize::from(probe), Ordering::SeqCst);
+        let overview = json!({
+            "ts": annona::util::now_ts(),
+            "pools": [{
+                "pool_id": "claude",
+                "provider": "claude",
+                "source": "fake",
+                "confidence": "exact_cli",
+                "observed_at": annona::util::now_ts() - observed_age_sec,
+                "claude_used_recently": used_recently,
+            }],
+        });
+        store.record_snapshot(&overview)?;
+        Ok(overview)
+    });
+    let poller = annona::daemon::PollLoop::new(config, store, collector);
+    (directory, poller, probes)
+}
+
+#[test]
+fn scheduled_polls_probe_claude_once_when_its_observation_is_outdated() {
+    let (_directory, poller, probes) = poller_seeing(1000.0, true, 900);
+    poller.scheduled_poll();
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+    poller.scheduled_poll();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    poller.scheduled_poll();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn scheduled_polls_leave_claude_alone_when_a_probe_is_not_needed() {
+    for (observed_age_sec, used_recently, refresh_sec) in [(100.0, true, 900), (1000.0, false, 900), (1000.0, true, 0)] {
+        let (_directory, poller, probes) = poller_seeing(observed_age_sec, used_recently, refresh_sec);
+        poller.scheduled_poll();
+        poller.scheduled_poll();
+        assert_eq!(probes.load(Ordering::SeqCst), 0, "{observed_age_sec} {used_recently} {refresh_sec}");
+    }
+}

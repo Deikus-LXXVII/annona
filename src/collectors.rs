@@ -40,6 +40,7 @@ pub const GEMINI_MODELS: [&str; 5] = [
     "gemini-4-hydrogen",
     "gemini-pro-orchestrator-neon",
 ];
+const CLAUDE_QUOTA_TIMEOUT_SEC: u64 = 35;
 pub const THIRD_PARTY_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-5-5"];
 
 fn slugify_group_name(name: &str) -> String {
@@ -147,14 +148,27 @@ fn expire_window(used_pct: Option<f64>, resets_at: Option<f64>, flagged_elapsed:
     }
 }
 
+fn read_claude_quota(config: &Config, subcommand: &str) -> std::result::Result<Value, String> {
+    let argv = [config.claude_quota_bin.as_str(), subcommand, "--json"].map(str::to_string);
+    run_json_command(&argv, CLAUDE_QUOTA_TIMEOUT_SEC)
+}
+
+pub fn claude_observation_is_outdated(overview: &Value, max_age_sec: u64, now: f64) -> bool {
+    let claude = overview
+        .get("pools")
+        .and_then(Value::as_array)
+        .and_then(|pools| pools.iter().find(|pool| pool["pool_id"] == "claude"));
+    let Some(claude) = claude.filter(|pool| pool["claude_used_recently"] == true) else {
+        return false;
+    };
+    finite_float(claude.get("observed_at")).is_none_or(|observed_at| now - observed_at >= max_age_sec as f64)
+}
+
 pub fn collect_claude(config: &Config, live_probe: bool) -> Value {
-    let subcommand = if live_probe { "probe" } else { "status" };
-    let argv = vec![
-        config.claude_quota_bin.clone(),
-        subcommand.to_string(),
-        "--json".to_string(),
-    ];
-    let data = match run_json_command(&argv, if live_probe { 35 } else { 15 }) {
+    let probed = live_probe.then(|| read_claude_quota(config, "probe")).and_then(std::result::Result::ok);
+    let subcommand = if probed.is_some() { "probe" } else { "status" };
+    let probe_failure = (live_probe && probed.is_none()).then_some("live probe failed; showing the last observation");
+    let data = match probed.map_or_else(|| read_claude_quota(config, "status"), Ok) {
         Ok(data) => data,
         Err(error) => {
             return unavailable_pool(
@@ -196,13 +210,14 @@ pub fn collect_claude(config: &Config, live_probe: bool) -> Value {
         "ok": true,
         "source": format!("claude-quota:{}", display_or(seven.get("source"), subcommand)),
         "confidence": if weekly.used_pct.is_some() { "exact_cli" } else { "unavailable" },
-        "error": Value::Null,
+        "error": probe_failure,
         "used_pct": optional_number(weekly.used_pct),
         "resets_at": optional_number(weekly.resets_at),
         "weekly_reset_elapsed": weekly.elapsed,
         "five_hour_used_pct": optional_number(five_hour.used_pct),
         "five_hour_resets_at": optional_number(five_hour.resets_at),
         "observed_at": optional_number(parse_iso_timestamp(seven.get("observed_at"))),
+        "claude_used_recently": truthy_optional(data.get("local_usage_5h")),
         "local_usage_24h": local_usage,
     })
 }

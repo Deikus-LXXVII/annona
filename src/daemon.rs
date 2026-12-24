@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use crate::collectors::{default_collector, read_keychain_secret, CollectorFn};
+use crate::collectors::{claude_observation_is_outdated, default_collector, read_keychain_secret, CollectorFn};
 use crate::config::Config;
 use crate::error::Error;
 use crate::mcp::{compact_overview, compact_route};
@@ -170,6 +170,24 @@ impl PollLoop {
         outcome
     }
 
+    pub fn scheduled_poll(&self) -> PollOutcome {
+        self.poll_now(self.claim_claude_refresh())
+    }
+
+    fn claim_claude_refresh(&self) -> bool {
+        let max_age_sec = self.config.claude_refresh_sec;
+        if max_age_sec == 0 {
+            return false;
+        }
+        let outdated = self
+            .store
+            .load_latest_overview()
+            .ok()
+            .flatten()
+            .is_some_and(|overview| claude_observation_is_outdated(&overview, max_age_sec, now_ts()));
+        outdated && self.store.claim_probe("claude", max_age_sec).is_ok_and(|claim| claim.allowed)
+    }
+
     pub fn status(&self) -> Value {
         let (timestamp, error) = self
             .last_poll
@@ -183,7 +201,7 @@ impl PollLoop {
         let (flag, condvar) = &self.wakeup;
         while !self.stopping.load(Ordering::SeqCst) {
             *flag.lock().unwrap_or_else(PoisonError::into_inner) = false;
-            self.poll_now(false);
+            self.scheduled_poll();
             let guard = flag.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = condvar.wait_timeout_while(guard, self.next_sleep(), |woken| {
                 !*woken && !self.stopping.load(Ordering::SeqCst)

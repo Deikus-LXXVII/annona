@@ -17,6 +17,7 @@ pub struct Config {
     pub poll_interval_sec: u64,
     pub idle_poll_interval_sec: u64,
     pub probe_cooldown_sec: u64,
+    pub claude_refresh_sec: u64,
     pub target_remaining_pct: f64,
 }
 
@@ -82,6 +83,7 @@ impl Config {
             poll_interval_sec: env_parsed("ANNONA_POLL_SEC", 300),
             idle_poll_interval_sec: env_parsed("ANNONA_IDLE_POLL_SEC", 600),
             probe_cooldown_sec: env_parsed("ANNONA_PROBE_COOLDOWN_SEC", 300),
+            claude_refresh_sec: env_parsed("ANNONA_CLAUDE_REFRESH_SEC", 900),
             target_remaining_pct: env_parsed("ANNONA_TARGET_REMAINING_PCT", 10.0),
         }
     }
