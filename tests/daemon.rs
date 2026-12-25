@@ -729,7 +729,7 @@ fn poller_seeing(activity: ClaudeActivity, refresh_sec: u64, probe_works: bool) 
             "pools": [{
                 "pool_id": "claude",
                 "observed_at": moment(if probe { Some(0.0) } else { activity.observed_age_sec }),
-                "last_used_at": moment(activity.used_age_sec),
+                "unobserved_use_at": moment(activity.used_age_sec),
             }],
         }))
     });
@@ -754,7 +754,7 @@ fn first_scheduled_poll_probes_claude_used_after_an_outdated_observation() {
 #[test]
 fn scheduled_polls_do_not_probe_an_idle_fresh_or_unreported_claude() {
     for (observed_age_sec, used_age_sec, refresh_sec) in [
-        (1000.0, Some(2000.0), 900),
+        (2000.0, Some(1000.0), 900),
         (1000.0, None, 900),
         (100.0, Some(10.0), 900),
         (1000.0, Some(10.0), 0),
@@ -770,7 +770,7 @@ fn scheduled_polls_do_not_probe_an_idle_fresh_or_unreported_claude() {
 fn scheduled_polls_respect_a_recent_manual_probe() {
     let activity = ClaudeActivity { observed_age_sec: Some(100.0), used_age_sec: Some(10.0) };
     let observed = poller_seeing(activity, 60, true);
-    observed.store.mark_probed("claude").unwrap();
+    observed.store.restore_probe("claude", Some(annona::util::now_ts() - 100.0), None).unwrap();
     observed.poller.scheduled_poll();
     assert_eq!(*observed.polls.lock().unwrap(), [false]);
 }
@@ -782,6 +782,7 @@ fn scheduled_polls_keep_the_probe_available_when_none_ran() {
     let held = busy.poller.poll_lock.lock().unwrap();
     assert!(matches!(busy.poller.scheduled_poll(), PollOutcome::InProgress(_)));
     drop(held);
+    assert!(busy.polls.lock().unwrap().is_empty());
     assert!(busy.store.can_probe("claude", 300).unwrap().0);
 
     let failing = poller_seeing(outdated(), 900, false);

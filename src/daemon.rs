@@ -145,6 +145,10 @@ impl PollLoop {
     }
 
     pub fn poll_now(&self, probe_claude: bool) -> PollOutcome {
+        self.poll_exclusively(|| self.collect(probe_claude))
+    }
+
+    fn poll_exclusively(&self, poll: impl FnOnce() -> PollOutcome) -> PollOutcome {
         let _guard = match self.poll_lock.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -153,6 +157,10 @@ impl PollLoop {
                 return PollOutcome::InProgress(cached);
             }
         };
+        poll()
+    }
+
+    fn collect(&self, probe_claude: bool) -> PollOutcome {
         let attempt = catch_unwind(AssertUnwindSafe(|| {
             (self.collector)(&self.config, &self.store, probe_claude)
         }));
@@ -172,7 +180,11 @@ impl PollLoop {
     }
 
     pub fn scheduled_poll(&self) -> PollOutcome {
-        let cached = self.poll_now(false);
+        self.poll_exclusively(|| self.collect_with_recent_claude_quota())
+    }
+
+    fn collect_with_recent_claude_quota(&self) -> PollOutcome {
+        let cached = self.collect(false);
         let max_age_sec = self.config.claude_refresh_sec;
         let outdated = matches!(&cached, PollOutcome::Overview(overview)
             if claude_observation_is_outdated(overview, max_age_sec, now_ts()));
@@ -183,8 +195,8 @@ impl PollLoop {
         let Some(claim) = self.store.claim_probe("claude", cooldown_sec).ok().filter(|claim| claim.allowed) else {
             return cached;
         };
-        let probed = self.poll_now(true);
-        if !matches!(probed, PollOutcome::Overview(_)) {
+        let probed = self.collect(true);
+        if matches!(probed, PollOutcome::Error(_)) {
             let _ = self.store.restore_probe("claude", claim.previous_ts, claim.claimed_ts);
         }
         probed

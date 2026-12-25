@@ -186,7 +186,7 @@ fn failed_claude_probe_falls_back_to_the_last_observation() {
     assert_eq!(pool["ok"], true, "{pool}");
     assert_eq!(pool["used_pct"], 54.0);
     assert_eq!(pool["observed_at"], 1000.0);
-    assert_eq!(pool["last_used_at"], 2000.0);
+    assert_eq!(pool["unobserved_use_at"], 2000.0);
     assert_eq!(pool["error"], "live probe failed: login expired");
     let compact = annona::mcp::compact_overview(&serde_json::json!({"pools": [pool]}));
     assert_eq!(compact["pools"][0]["error"], "live probe failed: login expired");
@@ -196,4 +196,26 @@ fn failed_claude_probe_falls_back_to_the_last_observation() {
     let unavailable = collect_claude(&config, true);
     assert_eq!(unavailable["ok"], false);
     assert_eq!(unavailable["error"].as_str().unwrap().trim(), "live probe failed: probe broken; status broken");
+}
+
+#[test]
+fn claude_use_counts_as_unobserved_only_after_the_observation_and_the_last_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let quota_script = directory.path().join("claude-quota");
+    let mut config = test_config(directory.path());
+    config.claude_quota_bin = quota_script.to_string_lossy().into_owned();
+    for (observed_at, window_end, used_at, expected) in [
+        ("1000", "2000", "3000", Some(3000.0)),
+        ("1000", "2000", "1500", None),
+        ("1000", "4102444800", "1500", Some(1500.0)),
+        ("1000", "4102444800", "900", None),
+        ("null", "null", "1500", Some(1500.0)),
+        ("1000", "2000", "null", None),
+    ] {
+        let answer = format!(
+            r#"{{"seven_day":{{"used_percentage":54,"observed_at":{observed_at}}},"five_hour":{{"resets_at":{window_end}}},"last_used_at":{used_at}}}"#
+        );
+        write_script(&quota_script, &format!("printf '%s' '{answer}'"));
+        assert_eq!(collect_claude(&config, false)["unobserved_use_at"].as_f64(), expected, "{answer}");
+    }
 }

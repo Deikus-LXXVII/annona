@@ -16,7 +16,7 @@ Paid AI coding subscriptions reset on rolling 5-hour and weekly cycles. Leaving 
 
 ## Data Sources (100% Update-Safe)
 
-- **Claude Code:** official `claude-quota` CLI (`status --json` and cooldown-gated `probe --json`). `status` only reads the last observation, so the daemon runs `probe` itself when `status` reports a `last_used_at` later than the observation and the observation is older than `ANNONA_CLAUDE_REFRESH_SEC` (default 900, `0` turns it off).
+- **Claude Code:** official `claude-quota` CLI (`status --json` and cooldown-gated `probe --json`). `status` only reads the last observation, so the daemon runs `probe` itself when Claude was used within the last `ANNONA_CLAUDE_REFRESH_SEC` (default 900, `0` turns it off), the observation is older than that, and the use is later than the observation and the end of the last known 5-hour window. The use time is the optional `last_used_at` field of `status`.
 - **Antigravity (Gemini + 3P Claude/GPT):** official `agy usage --json` (zero tokens consumed).
 - **Cursor / Grok Build:** local read-only T3 Code usage summary cache plus optional manual calibration anchors (`annona anchor`).
 - **OpenCode:** official `opencode stats --days 7 --json`.

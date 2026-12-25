@@ -145,11 +145,9 @@ pub fn claude_observation_is_outdated(overview: &Value, max_age_sec: u64, now: f
         .and_then(Value::as_array)
         .and_then(|pools| pools.iter().find(|pool| pool["pool_id"] == "claude"));
     let moment = |key: &str| claude.and_then(|pool| finite_float(pool.get(key)));
-    let Some(last_used_at) = moment("last_used_at") else {
-        return false;
-    };
-    moment("observed_at")
-        .is_none_or(|observed_at| last_used_at > observed_at && now - observed_at >= max_age_sec as f64)
+    let max_age_sec = max_age_sec as f64;
+    moment("unobserved_use_at").is_some_and(|used_at| now - used_at < max_age_sec)
+        && moment("observed_at").is_none_or(|observed_at| now - observed_at >= max_age_sec)
 }
 
 pub fn collect_claude(config: &Config, live_probe: bool) -> Value {
@@ -189,6 +187,11 @@ pub fn collect_claude(config: &Config, live_probe: bool) -> Value {
         truthy_optional(five.get("reset_elapsed")),
         now,
     );
+    let observed_at = parse_iso_timestamp(seven.get("observed_at"));
+    let last_window_end = parse_iso_timestamp(five.get("resets_at")).filter(|reset| *reset <= now);
+    let unobserved_use_at = parse_iso_timestamp(data.get("last_used_at")).filter(|used_at| {
+        [observed_at, last_window_end].into_iter().flatten().all(|moment| *used_at > moment)
+    });
     let local_usage = data
         .get("local_usage_24h")
         .filter(|value| value.is_object())
@@ -208,8 +211,8 @@ pub fn collect_claude(config: &Config, live_probe: bool) -> Value {
         "weekly_reset_elapsed": weekly.elapsed,
         "five_hour_used_pct": optional_number(five_hour.used_pct),
         "five_hour_resets_at": optional_number(five_hour.resets_at),
-        "observed_at": optional_number(parse_iso_timestamp(seven.get("observed_at"))),
-        "last_used_at": optional_number(parse_iso_timestamp(data.get("last_used_at"))),
+        "observed_at": optional_number(observed_at),
+        "unobserved_use_at": optional_number(unobserved_use_at),
         "local_usage_24h": local_usage,
     })
 }
