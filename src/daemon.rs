@@ -172,21 +172,22 @@ impl PollLoop {
     }
 
     pub fn scheduled_poll(&self) -> PollOutcome {
-        self.poll_now(self.claim_claude_refresh())
-    }
-
-    fn claim_claude_refresh(&self) -> bool {
+        let cached = self.poll_now(false);
         let max_age_sec = self.config.claude_refresh_sec;
-        if max_age_sec == 0 {
-            return false;
+        let outdated = matches!(&cached, PollOutcome::Overview(overview)
+            if claude_observation_is_outdated(overview, max_age_sec, now_ts()));
+        if max_age_sec == 0 || !outdated || self.stopping.load(Ordering::SeqCst) {
+            return cached;
         }
-        let outdated = self
-            .store
-            .load_latest_overview()
-            .ok()
-            .flatten()
-            .is_some_and(|overview| claude_observation_is_outdated(&overview, max_age_sec, now_ts()));
-        outdated && self.store.claim_probe("claude", max_age_sec).is_ok_and(|claim| claim.allowed)
+        let cooldown_sec = max_age_sec.max(self.config.probe_cooldown_sec);
+        let Some(claim) = self.store.claim_probe("claude", cooldown_sec).ok().filter(|claim| claim.allowed) else {
+            return cached;
+        };
+        let probed = self.poll_now(true);
+        if !matches!(probed, PollOutcome::Overview(_)) {
+            let _ = self.store.restore_probe("claude", claim.previous_ts, claim.claimed_ts);
+        }
+        probed
     }
 
     pub fn status(&self) -> Value {

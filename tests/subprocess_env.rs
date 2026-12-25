@@ -178,18 +178,22 @@ fn url_helpers_resolve_and_compare_origins() {
 fn failed_claude_probe_falls_back_to_the_last_observation() {
     let directory = tempfile::tempdir().unwrap();
     let quota_script = directory.path().join("claude-quota");
-    write_script(
-        &quota_script,
-        r#"if [ "$1" = probe ]; then echo '{"seven_day":{}}'; exit 1; fi
-printf '{"seven_day":{"used_percentage":54,"resets_at":"2099-01-01T00:00:00Z","observed_at":1000},"local_usage_5h":{"claude-opus-5-6":{"turns":3}}}'"#,
-    );
+    let status_answer = r#"printf '{"seven_day":{"used_percentage":54,"resets_at":"2099-01-01T00:00:00Z","observed_at":1000},"last_used_at":2000}'"#;
+    write_script(&quota_script, &format!("if [ \"$1\" = probe ]; then echo 'login expired' >&2; exit 1; fi\n{status_answer}"));
     let mut config = test_config(directory.path());
     config.claude_quota_bin = quota_script.to_string_lossy().into_owned();
     let pool = collect_claude(&config, true);
     assert_eq!(pool["ok"], true, "{pool}");
     assert_eq!(pool["used_pct"], 54.0);
     assert_eq!(pool["observed_at"], 1000.0);
-    assert_eq!(pool["claude_used_recently"], true);
-    assert_eq!(pool["error"], "live probe failed; showing the last observation");
+    assert_eq!(pool["last_used_at"], 2000.0);
+    assert_eq!(pool["error"], "live probe failed: login expired");
+    let compact = annona::mcp::compact_overview(&serde_json::json!({"pools": [pool]}));
+    assert_eq!(compact["pools"][0]["error"], "live probe failed: login expired");
     assert!(collect_claude(&config, false)["error"].is_null());
+
+    write_script(&quota_script, "echo \"$1 broken\" >&2; exit 1");
+    let unavailable = collect_claude(&config, true);
+    assert_eq!(unavailable["ok"], false);
+    assert_eq!(unavailable["error"].as_str().unwrap().trim(), "live probe failed: probe broken; status broken");
 }

@@ -16,7 +16,7 @@ use crate::process::{read_keychain_secret, run_command, CommandResult};
 use crate::store::Store;
 use crate::util::{
     display_or, finite_float, now_ts, optional_number, parse_iso_timestamp, round_to, safe_int,
-    scrub_text, truthy_optional,
+    scrub_text, truncate_chars, truthy_optional,
 };
 use crate::VERSION;
 
@@ -144,19 +144,25 @@ pub fn claude_observation_is_outdated(overview: &Value, max_age_sec: u64, now: f
         .get("pools")
         .and_then(Value::as_array)
         .and_then(|pools| pools.iter().find(|pool| pool["pool_id"] == "claude"));
-    let Some(claude) = claude.filter(|pool| pool["claude_used_recently"] == true) else {
+    let moment = |key: &str| claude.and_then(|pool| finite_float(pool.get(key)));
+    let Some(last_used_at) = moment("last_used_at") else {
         return false;
     };
-    finite_float(claude.get("observed_at")).is_none_or(|observed_at| now - observed_at >= max_age_sec as f64)
+    moment("observed_at")
+        .is_none_or(|observed_at| last_used_at > observed_at && now - observed_at >= max_age_sec as f64)
 }
 
 pub fn collect_claude(config: &Config, live_probe: bool) -> Value {
-    let probed = live_probe.then(|| read_claude_quota(config, "probe")).and_then(std::result::Result::ok);
+    let (probed, probe_failure) = match live_probe.then(|| read_claude_quota(config, "probe")) {
+        Some(Ok(data)) => (Some(data), None),
+        Some(Err(error)) => (None, Some(format!("live probe failed: {}", truncate_chars(error.trim(), 200)))),
+        None => (None, None),
+    };
     let subcommand = if probed.is_some() { "probe" } else { "status" };
-    let probe_failure = (live_probe && probed.is_none()).then_some("live probe failed; showing the last observation");
     let data = match probed.map_or_else(|| read_claude_quota(config, "status"), Ok) {
         Ok(data) => data,
         Err(error) => {
+            let error = probe_failure.map_or_else(|| error.clone(), |failure| format!("{failure}; {error}"));
             return unavailable_pool(
                 "claude",
                 "Claude Code",
@@ -203,7 +209,7 @@ pub fn collect_claude(config: &Config, live_probe: bool) -> Value {
         "five_hour_used_pct": optional_number(five_hour.used_pct),
         "five_hour_resets_at": optional_number(five_hour.resets_at),
         "observed_at": optional_number(parse_iso_timestamp(seven.get("observed_at"))),
-        "claude_used_recently": truthy_optional(data.get("local_usage_5h")),
+        "last_used_at": optional_number(parse_iso_timestamp(data.get("last_used_at"))),
         "local_usage_24h": local_usage,
     })
 }

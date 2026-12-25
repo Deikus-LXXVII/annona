@@ -699,50 +699,93 @@ fn health_status_within(address: std::net::SocketAddr, read_timeout: Duration) -
     status_of(&raw)
 }
 
-fn poller_seeing(observed_age_sec: f64, used_recently: bool, refresh_sec: u64) -> (tempfile::TempDir, Arc<annona::daemon::PollLoop>, Arc<AtomicUsize>) {
+struct ClaudeActivity {
+    observed_age_sec: Option<f64>,
+    used_age_sec: Option<f64>,
+}
+
+struct ObservedPoller {
+    _directory: tempfile::TempDir,
+    poller: Arc<annona::daemon::PollLoop>,
+    store: Arc<Store>,
+    polls: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+fn poller_seeing(activity: ClaudeActivity, refresh_sec: u64, probe_works: bool) -> ObservedPoller {
     let directory = tempfile::tempdir().unwrap();
     let mut config = test_config(directory.path());
     config.claude_refresh_sec = refresh_sec;
+    config.probe_cooldown_sec = 300;
     let store = Arc::new(Store::open(&config.db_path()).unwrap());
-    let probes = Arc::new(AtomicUsize::new(0));
-    let counted_probes = Arc::clone(&probes);
-    let collector = Arc::new(move |_: &annona::config::Config, store: &Store, probe: bool| -> annona::error::Result<Value> {
-        counted_probes.fetch_add(usize::from(probe), Ordering::SeqCst);
-        let overview = json!({
-            "ts": annona::util::now_ts(),
+    let polls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_polls = Arc::clone(&polls);
+    let collector = Arc::new(move |_: &annona::config::Config, _: &Store, probe: bool| -> annona::error::Result<Value> {
+        recorded_polls.lock().unwrap().push(probe);
+        if probe && !probe_works {
+            return Err(Error::runtime("probe collector failed"));
+        }
+        let moment = |age: Option<f64>| age.map(|seconds| annona::util::now_ts() - seconds);
+        Ok(json!({
             "pools": [{
                 "pool_id": "claude",
-                "provider": "claude",
-                "source": "fake",
-                "confidence": "exact_cli",
-                "observed_at": annona::util::now_ts() - observed_age_sec,
-                "claude_used_recently": used_recently,
+                "observed_at": moment(if probe { Some(0.0) } else { activity.observed_age_sec }),
+                "last_used_at": moment(activity.used_age_sec),
             }],
-        });
-        store.record_snapshot(&overview)?;
-        Ok(overview)
+        }))
     });
-    let poller = annona::daemon::PollLoop::new(config, store, collector);
-    (directory, poller, probes)
+    let poller = annona::daemon::PollLoop::new(config, Arc::clone(&store), collector);
+    ObservedPoller { _directory: directory, poller, store, polls }
 }
 
 #[test]
-fn scheduled_polls_probe_claude_once_when_its_observation_is_outdated() {
-    let (_directory, poller, probes) = poller_seeing(1000.0, true, 900);
-    poller.scheduled_poll();
-    assert_eq!(probes.load(Ordering::SeqCst), 0);
-    poller.scheduled_poll();
-    assert_eq!(probes.load(Ordering::SeqCst), 1);
-    poller.scheduled_poll();
-    assert_eq!(probes.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn scheduled_polls_leave_claude_alone_when_a_probe_is_not_needed() {
-    for (observed_age_sec, used_recently, refresh_sec) in [(100.0, true, 900), (1000.0, false, 900), (1000.0, true, 0)] {
-        let (_directory, poller, probes) = poller_seeing(observed_age_sec, used_recently, refresh_sec);
-        poller.scheduled_poll();
-        poller.scheduled_poll();
-        assert_eq!(probes.load(Ordering::SeqCst), 0, "{observed_age_sec} {used_recently} {refresh_sec}");
+fn first_scheduled_poll_probes_claude_used_after_an_outdated_observation() {
+    for observed_age_sec in [Some(1000.0), None] {
+        let activity = ClaudeActivity { observed_age_sec, used_age_sec: Some(60.0) };
+        let observed = poller_seeing(activity, 900, true);
+        let PollOutcome::Overview(overview) = observed.poller.scheduled_poll() else { panic!("expected an overview") };
+        assert_eq!(*observed.polls.lock().unwrap(), [false, true]);
+        let observed_at = overview["pools"][0]["observed_at"].as_f64().unwrap();
+        assert!(annona::util::now_ts() - observed_at < 100.0);
+        observed.poller.scheduled_poll();
+        assert_eq!(*observed.polls.lock().unwrap(), [false, true, false]);
     }
+}
+
+#[test]
+fn scheduled_polls_do_not_probe_an_idle_fresh_or_unreported_claude() {
+    for (observed_age_sec, used_age_sec, refresh_sec) in [
+        (1000.0, Some(2000.0), 900),
+        (1000.0, None, 900),
+        (100.0, Some(10.0), 900),
+        (1000.0, Some(10.0), 0),
+    ] {
+        let activity = ClaudeActivity { observed_age_sec: Some(observed_age_sec), used_age_sec };
+        let observed = poller_seeing(activity, refresh_sec, true);
+        observed.poller.scheduled_poll();
+        assert_eq!(*observed.polls.lock().unwrap(), [false], "{observed_age_sec} {used_age_sec:?} {refresh_sec}");
+    }
+}
+
+#[test]
+fn scheduled_polls_respect_a_recent_manual_probe() {
+    let activity = ClaudeActivity { observed_age_sec: Some(100.0), used_age_sec: Some(10.0) };
+    let observed = poller_seeing(activity, 60, true);
+    observed.store.mark_probed("claude").unwrap();
+    observed.poller.scheduled_poll();
+    assert_eq!(*observed.polls.lock().unwrap(), [false]);
+}
+
+#[test]
+fn scheduled_polls_keep_the_probe_available_when_none_ran() {
+    let outdated = || ClaudeActivity { observed_age_sec: Some(1000.0), used_age_sec: Some(10.0) };
+    let busy = poller_seeing(outdated(), 900, true);
+    let held = busy.poller.poll_lock.lock().unwrap();
+    assert!(matches!(busy.poller.scheduled_poll(), PollOutcome::InProgress(_)));
+    drop(held);
+    assert!(busy.store.can_probe("claude", 300).unwrap().0);
+
+    let failing = poller_seeing(outdated(), 900, false);
+    assert!(matches!(failing.poller.scheduled_poll(), PollOutcome::Error(_)));
+    assert_eq!(*failing.polls.lock().unwrap(), [false, true]);
+    assert!(failing.store.can_probe("claude", 300).unwrap().0);
 }

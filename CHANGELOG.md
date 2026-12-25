@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- The daemon refreshes the Claude quota itself. It used to read only the cached `claude-quota status`, which nothing updates when Claude runs outside a terminal, so routing could follow percentages that were days old. A scheduled poll now runs `claude-quota probe` when Claude was used in the last 5 hours and the observation is older than `ANNONA_CLAUDE_REFRESH_SEC` (default 900, `0` turns it off).
-- A failed Claude probe falls back to the last observation instead of marking the pool unavailable, and `claude-quota status` may take 35 seconds instead of 15 on a busy machine.
+- The daemon refreshes the Claude quota itself. It used to read only the cached `claude-quota status`, which nothing updates when Claude runs outside a terminal, so routing could follow percentages that were days old. A scheduled poll now runs `claude-quota probe` when `status` reports a `last_used_at` later than the observation and the observation is older than `ANNONA_CLAUDE_REFRESH_SEC` (default 900, `0` turns it off). An idle Claude is never probed, so a probe does not open a 5-hour window on its own.
+- A failed Claude probe falls back to the last observation instead of marking the pool unavailable, compact status shows the `error`, and `claude-quota status` may take 35 seconds instead of 15 on a busy machine.
 - The `claude` pool routes to Claude Opus 5.6 and Sonnet 5.6. Google Antigravity still offers only 5.5, so `antigravity-3p` serves the same roles with `claude-opus-5-5` and `claude-sonnet-5-5` as best-fit models. The pool registry lists these pairs in `model_equivalents`.
 - `high` and `critical` work prefers the current release: a best-fit pool that serves an equivalent older release ranks after every other dispatchable best-fit pool, also when `claude` is in `CONSERVE`. `antigravity-3p` then acts as the fallback, and takes the work when the other best-fit pools cannot dispatch. `normal` work still follows quota headroom.
 - An `available_models` list that names only the 5.5 releases now limits a Claude route to `antigravity-3p`.

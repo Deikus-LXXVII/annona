@@ -227,6 +227,9 @@ fn compact_pool(pool: &Value) -> Value {
     if let Some(target) = policy.get("offload_to_pool").filter(|value| truthy(value)) {
         out.insert("offload_to_pool".to_string(), target.clone());
     }
+    if let Some(error) = present(pool.get("error")) {
+        out.insert("error".to_string(), error.clone());
+    }
     if let Some(cost) = spend.get("cost_7d_usd").filter(|value| truthy(value)) {
         out.insert("cost_7d_usd".to_string(), cost.clone());
     }
