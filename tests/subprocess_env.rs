@@ -33,6 +33,7 @@ fn serve_once(listener: TcpListener, response: String, seen: Arc<Mutex<Vec<Strin
 #[test]
 fn collectors_strip_secrets_decode_lossily_and_drop_cross_origin_auth() {
     let directory = tempfile::tempdir().unwrap();
+    std::env::set_var("ANNONA_SECRETS_FILE", directory.path().join("absent.env"));
     std::env::set_var("ANNONA_TOKEN", "leak-annona");
     std::env::set_var("FORNAX_TOKEN", "fornax-secret");
     std::env::set_var("TABULARIUM_TOKEN", "leak-tabularium");
