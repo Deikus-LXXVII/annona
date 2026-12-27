@@ -22,6 +22,7 @@ use crate::assignment::{route_with_assignment, AssignmentFilters};
 use crate::pacing::{RouteRequest, IMPORTANCE_LEVELS, PSTACK_ROLES};
 use crate::plan::{plan_batch, run_reserve, PlanRequest, MAX_PLAN_BODY_BYTES};
 use crate::process::read_keychain_secret;
+use crate::secrets::configured_secret;
 use crate::reservation::{CONFLICT_KIND, NOT_FOUND_KIND};
 use crate::store::Store;
 use crate::util::{
@@ -1217,8 +1218,7 @@ fn truthy_env(name: &str) -> bool {
 }
 
 fn resolve_auth_token() -> String {
-    let configured = std::env::var("ANNONA_TOKEN").unwrap_or_default().trim().to_string();
-    if !configured.is_empty() {
+    if let Some(configured) = configured_secret("ANNONA_TOKEN") {
         return configured;
     }
     if truthy_env("ANNONA_USE_KEYCHAIN") {

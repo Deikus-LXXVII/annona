@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::httpclient::{self, HttpTimeouts};
 use crate::process::read_keychain_secret;
+use crate::secrets::configured_secret;
 use crate::store::Store;
 use crate::util::{now_ts, round_to};
 
@@ -150,13 +151,7 @@ impl RoutingOutcomes {
 }
 
 fn read_token() -> String {
-    if let Ok(token) = std::env::var("TABULARIUM_TOKEN") {
-        let token = token.trim();
-        if !token.is_empty() {
-            return token.to_string();
-        }
-    }
-    read_keychain_secret(TOKEN_KEYCHAIN_SERVICE)
+    configured_secret("TABULARIUM_TOKEN").unwrap_or_else(|| read_keychain_secret(TOKEN_KEYCHAIN_SERVICE))
 }
 
 pub fn fetch_routing_outcomes(config: &Config, timeouts: &HttpTimeouts) -> Option<RoutingOutcomes> {

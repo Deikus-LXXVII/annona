@@ -10,6 +10,7 @@ pub mod plan;
 pub mod pools;
 pub mod process;
 pub mod reservation;
+pub mod secrets;
 pub mod store;
 pub mod util;
 

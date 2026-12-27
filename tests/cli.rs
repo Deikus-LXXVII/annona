@@ -152,6 +152,7 @@ fn daemon_refuses_remote_bind_without_token() {
         .env("ANNONA_PORT", "0")
         .env_remove("ANNONA_TOKEN")
         .env_remove("ANNONA_USE_KEYCHAIN")
+        .env("ANNONA_SECRETS_FILE", directory.path().join("absent.env"))
         .env_remove("ANNONA_ALLOW_UNAUTH_REMOTE");
     let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(1));

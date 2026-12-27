@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tokens can be 1Password references (`op://vault/item/field`), set in the environment or in `~/.config/annona/secrets.env`. See "1Password" in the README.
 - The daemon refreshes the Claude quota itself. It used to read only the cached `claude-quota status`, which nothing updates when Claude runs outside a terminal, so routing could follow percentages that were days old. A scheduled poll now runs `claude-quota probe` when Claude was used within the last `ANNONA_CLAUDE_REFRESH_SEC` (default 900, `0` turns it off), the observation is older than that, and the use is later than the observation and the end of the last known 5-hour window. The use time is the optional `last_used_at` field of `status`. An idle Claude is not probed, so a probe does not open a 5-hour window for it.
 - A failed Claude probe falls back to the last observation instead of marking the pool unavailable, compact status shows the `error`, and `claude-quota status` may take 35 seconds instead of 15 on a busy machine.
 - The `claude` pool routes to Claude Opus 5.6 and Sonnet 5.6. Google Antigravity still offers only 5.5, so `antigravity-3p` serves the same roles with `claude-opus-5-5` and `claude-sonnet-5-5` as best-fit models. The pool registry lists these pairs in `model_equivalents`.

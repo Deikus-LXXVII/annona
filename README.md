@@ -60,6 +60,22 @@ Non-loopback binds refuse to start without `ANNONA_TOKEN` (unless `ANNONA_ALLOW_
 
 The daemon bounds slow or hostile clients. A request head plus body must arrive within 10 seconds in total (not per read); a slower client gets `408` and the connection closes. A `POST` whose `Content-Length` exceeds the route limit (16 KiB, or the worst-case plan size for `/api/plan`) gets `400` immediately without reading the body. After the reply the daemon closes its write side and discards at most 4 MiB for at most 0.5 seconds, so the client still receives the `400` instead of a connection reset. At most 64 TCP connections are handled at once; more get `503` and close. The Unix socket has its own 64 handlers, so TCP clients cannot starve local `annona-mcp` calls. The daemon waits for unread body bytes only when some remain, and discards at most the declared length.
 
+### 1Password
+
+`ANNONA_TOKEN`, `FORNAX_TOKEN`, and `TABULARIUM_TOKEN` accept a 1Password secret reference (`op://vault/item/field`) instead of the secret itself. The reference can also live in `~/.config/annona/secrets.env`, which the daemon, the CLI, and the MCP server all read:
+
+```bash
+ANNONA_TOKEN=op://Private/annona/credential
+FORNAX_TOKEN=op://Private/fornax/credential
+TABULARIUM_TOKEN=op://Private/tabularium/credential
+ANNONA_OP_BIN=op
+```
+
+- An environment variable wins over the file. The file accepts only `op://` references; a plain value there is ignored with a warning, so no secret is stored in it.
+- `ANNONA_OP_BIN` names the `op` binary or a wrapper that signs in with a service account (default `op`). `ANNONA_SECRETS_FILE` moves the file.
+- A value is cached in memory for 1 hour and a failed read for 5 minutes, because 1Password limits service account requests per day. A rotated token is picked up after at most 1 hour or a restart.
+- When a reference is set and cannot be read, the macOS Keychain is not used as a fallback. Without a reference the Keychain lookup works as before.
+
 ## pstack roles and quality-first routing
 
 `annona_route`, `annona route --role`, and `GET /api/route?role=` route by pstack 1.0.0 role. Each role names a pstack model, a set of best-fit pools, and a default importance. Without `role`, `task_kind` picks one: `code` -> `feature`, `architecture` -> `strongest-judgment`, `review` -> `review`, `research` -> `research`, anything else -> `general`.
