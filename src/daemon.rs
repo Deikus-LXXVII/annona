@@ -1217,14 +1217,14 @@ fn truthy_env(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_auth_token() -> String {
-    if let Some(configured) = configured_secret("ANNONA_TOKEN") {
-        return configured;
+fn resolve_auth_token() -> Result<String, String> {
+    if let Some(configured) = configured_secret("ANNONA_TOKEN")? {
+        return Ok(configured);
     }
     if truthy_env("ANNONA_USE_KEYCHAIN") {
-        return read_keychain_secret("annona-token");
+        return Ok(read_keychain_secret("annona-token"));
     }
-    String::new()
+    Ok(String::new())
 }
 
 fn resolve_bind_address(host: &str, port: u16) -> Option<SocketAddr> {
@@ -1266,7 +1266,13 @@ pub fn parse_hosts(bind_host: &str) -> Vec<String> {
 }
 
 pub fn run_daemon(config: Config) -> i32 {
-    let auth_token = resolve_auth_token();
+    let auth_token = match resolve_auth_token() {
+        Ok(token) => token,
+        Err(message) => {
+            eprintln!("Refusing to start without the configured ANNONA_TOKEN: {message}");
+            return 1;
+        }
+    };
     let allow_unauthenticated_remote = truthy_env("ANNONA_ALLOW_UNAUTH_REMOTE");
     let hosts = parse_hosts(&config.bind_host);
     let remote = hosts.iter().any(|host| !LOOPBACK_HOSTS.contains(&host.as_str()));

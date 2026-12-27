@@ -13,7 +13,7 @@ use crate::httpclient;
 use crate::pacing::{apply_cross_provider_offload, compute_swarm_split, evaluate_pool_pacing, PacingInput};
 use crate::pools::{CLAUDE_MODELS, GEMINI_MODELS, THIRD_PARTY_MODELS};
 use crate::process::{read_keychain_secret, run_command, CommandResult};
-use crate::secrets::configured_secret;
+use crate::secrets::configured_secret_or;
 use crate::store::Store;
 use crate::util::{
     display_or, finite_float, now_ts, optional_number, parse_iso_timestamp, round_to, safe_int,
@@ -634,7 +634,7 @@ pub fn collect_t3_usage_summary(userdata_dir: &Path) -> Value {
 }
 
 fn read_fornax_token() -> String {
-    configured_secret("FORNAX_TOKEN").unwrap_or_else(|| read_keychain_secret("fornax-token"))
+    configured_secret_or("FORNAX_TOKEN", || read_keychain_secret("fornax-token"))
 }
 
 pub fn collect_fornax_companion(config: &Config) -> Option<Value> {

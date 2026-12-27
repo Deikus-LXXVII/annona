@@ -71,10 +71,10 @@ TABULARIUM_TOKEN=op://Private/tabularium/credential
 ANNONA_OP_BIN=op
 ```
 
-- An environment variable wins over the file. The file accepts only `op://` references; a plain value there is ignored with a warning, so no secret is stored in it.
+- An environment variable wins over the file. The file accepts only `op://` references; a plain value there is an error, so no secret is stored in it.
 - `ANNONA_OP_BIN` names the `op` binary or a wrapper that signs in with a service account (default `op`). `ANNONA_SECRETS_FILE` moves the file.
-- A value is cached in memory for 1 hour and a failed read for 5 minutes, because 1Password limits service account requests per day. A rotated token is picked up after at most 1 hour or a restart.
-- When a reference is set and cannot be read, the macOS Keychain is not used as a fallback. Without a reference the Keychain lookup works as before.
+- A value is cached in memory for 1 hour and a failed read for 5 minutes, because 1Password limits service account requests per day. If a later read fails, the last value stays in use. Requests to other services use a rotated token after at most 1 hour. A server checks its own clients against the token it read at start, so restart it after a rotation.
+- When a reference is set and cannot be read, a server refuses to start, also on loopback, and the macOS Keychain is not used as a fallback. Without a reference the Keychain lookup works as before.
 
 ## pstack roles and quality-first routing
 
