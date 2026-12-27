@@ -2,7 +2,6 @@ mod support;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,11 +9,10 @@ use std::time::Duration;
 use annona::collectors::{collect_claude, collect_fornax_companion};
 use annona::httpclient::{origin_of, resolve_location};
 use annona::process::{run_command, CommandResult};
-use support::test_config;
+use support::{test_config, write_executable_from_child_process};
 
 fn write_script(path: &Path, body: &str) {
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_from_child_process(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 fn serve_once(listener: TcpListener, response: String, seen: Arc<Mutex<Vec<String>>>) {
@@ -217,6 +215,8 @@ fn claude_use_counts_as_unobserved_only_after_the_observation_and_the_last_windo
             r#"{{"seven_day":{{"used_percentage":54,"observed_at":{observed_at}}},"five_hour":{{"resets_at":{window_end}}},"last_used_at":{used_at}}}"#
         );
         write_script(&quota_script, &format!("printf '%s' '{answer}'"));
-        assert_eq!(collect_claude(&config, false)["unobserved_use_at"].as_f64(), expected, "{answer}");
+        let pool = collect_claude(&config, false);
+        assert_eq!(pool["ok"], true, "{pool}");
+        assert_eq!(pool["unobserved_use_at"].as_f64(), expected, "{answer}");
     }
 }

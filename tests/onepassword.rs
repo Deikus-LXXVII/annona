@@ -1,5 +1,6 @@
+mod support;
+
 use annona::secrets::configured_secret;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
@@ -10,8 +11,7 @@ fn write_fake_op(directory: &Path) -> PathBuf {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$3\" in\n  op://vault/good/credential) printf 'resolved-secret' ;;\n  *) echo 'missing item' >&2; exit 1 ;;\nesac\n",
         calls.display()
     );
-    std::fs::write(&program, body).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable_from_child_process(&program, &body);
     program
 }
 

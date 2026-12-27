@@ -388,3 +388,13 @@ pub fn status_line(written: &Arc<Mutex<Vec<u8>>>) -> String {
     let bytes = written.lock().unwrap();
     String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").to_string()
 }
+
+pub fn write_executable_from_child_process(path: &std::path::Path, body: &str) {
+    let status = std::process::Command::new("sh")
+        .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
